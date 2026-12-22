@@ -1,0 +1,664 @@
+#![windows_subsystem = "windows"]
+//! Окно программы: чистый Win32 и GDI, без фреймворков, чтобы exe был маленьким.
+mod engine;
+
+use engine::{Event, Request};
+use std::{
+    ffi::c_void,
+    fs,
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::Command,
+    ptr::{null, null_mut},
+    sync::Mutex,
+    time::Duration,
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
+    System::{Com::*, DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*},
+    UI::{
+        Controls::*,
+        HiDpi::*,
+        Input::KeyboardAndMouse::*,
+        Shell::*,
+        WindowsAndMessaging::*,
+    },
+};
+
+const W: i32 = 480;
+const H: i32 = 392;
+const PAD: i32 = 24;
+const RIGHT: i32 = W - PAD;
+const LABELS: i32 = 104; // где начинаются переключатели
+const WM_WORKER: u32 = WM_APP + 1;
+
+const BLACK: u32 = 0x000000;
+const WHITE: u32 = 0xFFFFFF;
+const LINE: u32 = 0x4A4A4A;
+const HOVER: u32 = 0x242424;
+const MUTED: u32 = 0xA0A0A0;
+const OFF: u32 = 0x6A6A6A;
+
+const VIDEO: [&str; 3] = ["mp4", "mkv", "webm"];
+const AUDIO: [&str; 4] = ["mp3", "m4a", "opus", "wav"];
+const HEIGHTS: [(u32, &str); 5] = [(480, "480p"), (720, "720p"), (1080, "1080p"), (1440, "2K"), (2160, "4K")];
+const BITRATES: [(u32, &str); 3] = [(128, "128"), (192, "192"), (320, "320")];
+
+/// То, что рабочий поток сообщает окну.
+struct Shared {
+    status: String,
+    progress: f32,
+    result: Option<Result<PathBuf, String>>,
+}
+static SHARED: Mutex<Shared> = Mutex::new(Shared { status: String::new(), progress: 0.0, result: None });
+
+#[derive(Clone, Copy, PartialEq)]
+enum Act {
+    Paste,
+    Audio(bool),
+    Height(u32),
+    Format(usize),
+    Bitrate(u32),
+    Folder,
+    Open,
+    Go,
+    Cancel,
+}
+
+struct Item {
+    act: Act,
+    label: String,
+    rc: RECT,
+    selected: bool,
+    enabled: bool,
+}
+
+struct App {
+    hwnd: HWND,
+    edit: HWND,
+    dpi: i32,
+    font: HFONT,
+    small: HFONT,
+    bold: HFONT,
+    black: HBRUSH,
+    audio: bool,
+    height: u32,
+    video_fmt: usize,
+    audio_fmt: usize,
+    bitrate: u32,
+    folder: PathBuf,
+    data: PathBuf,
+    busy: bool,
+    status: String,
+    last: Option<PathBuf>,
+    hover: Option<Act>,
+    focus: Option<Act>,
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
+    RECT { left: l, top: t, right: r, bottom: b }
+}
+
+impl App {
+    fn px(&self, v: i32) -> i32 {
+        (v * self.dpi + 48) / 96
+    }
+
+    fn scaled(&self, r: RECT) -> RECT {
+        rect(self.px(r.left), self.px(r.top), self.px(r.right), self.px(r.bottom))
+    }
+
+    /// Все кликабельные элементы в порядке обхода клавишей Tab.
+    fn items(&self) -> Vec<Item> {
+        let mut v = vec![];
+        let free = !self.busy;
+        let mut add = |act, label: &str, rc, selected, enabled| {
+            v.push(Item { act, label: label.to_string(), rc: self.scaled(rc), selected, enabled })
+        };
+        add(Act::Paste, "Вставить", rect(RIGHT - 96, 24, RIGHT, 68), false, free);
+        let mid = W / 2;
+        add(Act::Audio(false), "Видео", rect(PAD, 84, mid, 120), !self.audio, free);
+        add(Act::Audio(true), "Музыка", rect(mid, 84, RIGHT, 120), self.audio, free);
+        let cell = |i: usize, n: usize| {
+            let w = RIGHT - LABELS;
+            (LABELS + w * i as i32 / n as i32, LABELS + w * (i as i32 + 1) / n as i32)
+        };
+        let formats: &[&str] = if self.audio { &AUDIO } else { &VIDEO };
+        let chosen = if self.audio { self.audio_fmt } else { self.video_fmt };
+        for (i, f) in formats.iter().enumerate() {
+            let (l, r) = cell(i, formats.len());
+            add(Act::Format(i), &f.to_uppercase(), rect(l, 136, r, 168), i == chosen, free);
+        }
+        if !self.audio {
+            for (i, (h, t)) in HEIGHTS.iter().enumerate() {
+                let (l, r) = cell(i, HEIGHTS.len());
+                add(Act::Height(*h), t, rect(l, 180, r, 212), *h == self.height, free);
+            }
+        } else if self.audio_fmt == 0 {
+            for (i, (b, t)) in BITRATES.iter().enumerate() {
+                let (l, r) = cell(i, BITRATES.len());
+                add(Act::Bitrate(*b), t, rect(l, 180, r, 212), *b == self.bitrate, free);
+            }
+        }
+        add(Act::Folder, "Изменить", rect(RIGHT - 176, 224, RIGHT - 88, 256), false, free);
+        add(Act::Open, "Открыть", rect(RIGHT - 80, 224, RIGHT, 256), false, true);
+        if self.busy {
+            add(Act::Cancel, "Отмена", rect(RIGHT - 96, 276, RIGHT, 324), false, true);
+        } else {
+            add(Act::Go, "Скачать", rect(PAD, 276, RIGHT, 324), true, true);
+        }
+        v
+    }
+
+    fn redraw(&self) {
+        unsafe { InvalidateRect(self.hwnd, null(), 0) };
+    }
+
+    fn make_fonts(&mut self) {
+        let make = |size: i32, weight: i32| unsafe {
+            CreateFontW(-self.px(size), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, wide("Segoe UI").as_ptr())
+        };
+        let fonts = (make(14, 400), make(13, 400), make(16, 600));
+        unsafe {
+            for f in [self.font, self.small, self.bold] {
+                DeleteObject(f);
+            }
+        }
+        (self.font, self.small, self.bold) = fonts;
+        let r = self.scaled(rect(PAD + 12, 36, RIGHT - 96 - 12, 57));
+        unsafe {
+            SendMessageW(self.edit, WM_SETFONT, self.font as usize, 1);
+            MoveWindow(self.edit, r.left, r.top, r.right - r.left, r.bottom - r.top, 1);
+        }
+    }
+
+    fn text(&self, dc: HDC, s: &str, r: RECT, font: HFONT, color: u32, flags: u32) {
+        let mut r = r;
+        let w: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            SelectObject(dc, font);
+            SetTextColor(dc, color);
+            DrawTextW(dc, w.as_ptr(), w.len() as i32, &mut r, flags | DT_NOPREFIX);
+        }
+    }
+
+    fn fill(&self, dc: HDC, r: RECT, color: u32) {
+        unsafe {
+            let b = CreateSolidBrush(color);
+            FillRect(dc, &r, b);
+            DeleteObject(b);
+        }
+    }
+
+    fn frame(&self, dc: HDC, r: RECT, color: u32, width: i32) {
+        let t = self.px(width).max(1);
+        self.fill(dc, rect(r.left, r.top, r.right, r.top + t), color);
+        self.fill(dc, rect(r.left, r.bottom - t, r.right, r.bottom), color);
+        self.fill(dc, rect(r.left, r.top, r.left + t, r.bottom), color);
+        self.fill(dc, rect(r.right - t, r.top, r.right, r.bottom), color);
+    }
+
+    fn paint(&self, dc: HDC) {
+        const LEFT: u32 = DT_SINGLELINE | DT_VCENTER;
+        const MID: u32 = DT_SINGLELINE | DT_VCENTER | DT_CENTER;
+        unsafe { SetBkMode(dc, TRANSPARENT as i32) };
+        self.fill(dc, self.scaled(rect(0, 0, W, H)), BLACK);
+        let editing = unsafe { GetFocus() } == self.edit;
+        self.frame(dc, self.scaled(rect(PAD, 24, RIGHT - 96, 68)), if editing { WHITE } else { LINE }, 1);
+
+        let label = |s: &str, y: i32| self.text(dc, s, self.scaled(rect(PAD, y, LABELS, y + 32)), self.font, MUTED, LEFT);
+        label("Формат", 136);
+        label(if self.audio { "Битрейт" } else { "Качество" }, 180);
+        label("Папка", 224);
+        if self.audio && self.audio_fmt != 0 {
+            let s = if AUDIO[self.audio_fmt] == "wav" { "Без сжатия" } else { "Максимальный из доступных" };
+            self.text(dc, s, self.scaled(rect(LABELS, 180, RIGHT, 212)), self.font, WHITE, LEFT);
+        }
+        let name = self.folder.file_name().map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.folder.to_string_lossy().into_owned());
+        self.text(dc, &name, self.scaled(rect(LABELS, 224, RIGHT - 188, 256)), self.font, WHITE, LEFT | DT_END_ELLIPSIS);
+
+        for it in self.items() {
+            let hot = it.enabled && self.hover == Some(it.act);
+            let (bg, fg) = match (it.selected, it.enabled) {
+                (true, true) => (if hot { 0xDCDCDC } else { WHITE }, BLACK),
+                (true, false) => (OFF, BLACK),
+                (false, true) => (if hot { HOVER } else { BLACK }, WHITE),
+                (false, false) => (BLACK, OFF),
+            };
+            self.fill(dc, it.rc, bg);
+            if !it.selected {
+                self.frame(dc, it.rc, LINE, 1);
+            }
+            let font = if matches!(it.act, Act::Go | Act::Cancel) { self.bold } else { self.font };
+            self.text(dc, &it.label, it.rc, font, fg, MID);
+            if self.focus == Some(it.act) {
+                let g = self.px(3);
+                let r = rect(it.rc.left + g, it.rc.top + g, it.rc.right - g, it.rc.bottom - g);
+                self.frame(dc, r, if it.selected { BLACK } else { WHITE }, 2);
+            }
+        }
+
+        if self.busy {
+            let part = SHARED.lock().unwrap().progress;
+            let bar = self.scaled(rect(PAD, 276, RIGHT - 104, 324));
+            let edge = bar.left + ((bar.right - bar.left) as f32 * part) as i32;
+            let percent = format!("{}%", (part * 100.0) as i32);
+            self.frame(dc, bar, LINE, 1);
+            // подпись белая на чёрном и чёрная на белом: рисуем дважды с отсечением
+            for (l, r, color) in [(edge, bar.right, WHITE), (bar.left, edge, BLACK)] {
+                unsafe {
+                    SaveDC(dc);
+                    IntersectClipRect(dc, l, bar.top, r, bar.bottom);
+                }
+                if color == BLACK {
+                    self.fill(dc, bar, WHITE);
+                }
+                self.text(dc, &percent, bar, self.bold, color, MID);
+                unsafe { RestoreDC(dc, -1) };
+            }
+        }
+        let r = self.scaled(rect(PAD, 336, RIGHT, 378));
+        self.text(dc, &self.status, r, self.small, MUTED, DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL);
+    }
+
+    fn act(&mut self, a: Act) {
+        match a {
+            Act::Paste => {
+                if let Some(t) = clipboard(self.hwnd) {
+                    unsafe { SetWindowTextW(self.edit, wide(t.trim()).as_ptr()) };
+                }
+            }
+            Act::Audio(x) => self.audio = x,
+            Act::Height(h) => self.height = h,
+            Act::Format(i) if self.audio => self.audio_fmt = i,
+            Act::Format(i) => self.video_fmt = i,
+            Act::Bitrate(b) => self.bitrate = b,
+            Act::Folder => {
+                if let Some(p) = pick_folder(self.hwnd) {
+                    self.folder = p;
+                    self.last = None;
+                }
+            }
+            Act::Open => {
+                let mut c = Command::new("explorer.exe");
+                match self.last.as_ref().filter(|f| f.exists()) {
+                    Some(f) => c.raw_arg(format!("/select,\"{}\"", f.display())),
+                    None => c.arg(&self.folder),
+                };
+                let _ = c.spawn();
+            }
+            Act::Go => self.start(),
+            Act::Cancel => {
+                self.status = "Отменяю".into();
+                engine::cancel();
+            }
+        }
+        self.save();
+        self.redraw();
+    }
+
+    fn start(&mut self) {
+        if self.busy {
+            return;
+        }
+        let mut buf = [0u16; 4096];
+        let n = unsafe { GetWindowTextW(self.edit, buf.as_mut_ptr(), buf.len() as i32) };
+        let mut url = String::from_utf16_lossy(&buf[..n as usize]).trim().to_string();
+        if url.is_empty() {
+            self.status = "Сначала вставь ссылку".into();
+            return;
+        }
+        if !url.contains("://") {
+            url.insert_str(0, "https://");
+        }
+        if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) || !url.contains('.') {
+            self.status = "Это не похоже на ссылку".into();
+            return;
+        }
+        let req = Request {
+            url,
+            audio: self.audio,
+            height: self.height,
+            format: if self.audio { AUDIO[self.audio_fmt] } else { VIDEO[self.video_fmt] },
+            bitrate: self.bitrate,
+            folder: self.folder.clone(),
+        };
+        self.busy = true;
+        self.focus = None;
+        self.status = "Начинаю".into();
+        *SHARED.lock().unwrap() = Shared { status: self.status.clone(), progress: 0.0, result: None };
+        unsafe { SendMessageW(self.edit, EM_SETREADONLY, 1, 0) };
+        let (hwnd, data) = (self.hwnd, self.data.clone());
+        std::thread::spawn(move || {
+            let notify = || unsafe { PostMessageW(hwnd, WM_WORKER, 0, 0) };
+            let result = engine::download(&req, &data, &|e| {
+                {
+                    let mut s = SHARED.lock().unwrap();
+                    match e {
+                        Event::Status(t) => s.status = t,
+                        Event::Progress(p) => s.progress = p,
+                    }
+                }
+                notify();
+            });
+            SHARED.lock().unwrap().result = Some(result);
+            notify();
+        });
+    }
+
+    fn on_worker(&mut self) {
+        let mut s = SHARED.lock().unwrap();
+        if !self.busy {
+            return;
+        }
+        self.status = s.status.clone();
+        if let Some(r) = s.result.take() {
+            self.busy = false;
+            self.status = match r {
+                Ok(f) => {
+                    let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    self.last = Some(f);
+                    format!("Готово: {name}")
+                }
+                Err(e) => e,
+            };
+            unsafe {
+                SendMessageW(self.edit, EM_SETREADONLY, 0, 0);
+                if GetForegroundWindow() != self.hwnd {
+                    FlashWindow(self.hwnd, 1);
+                }
+            }
+        }
+        drop(s);
+        self.redraw();
+    }
+
+    fn hit(&self, lp: LPARAM) -> Option<Act> {
+        let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
+        self.items().into_iter()
+            .find(|i| i.enabled && x >= i.rc.left && x < i.rc.right && y >= i.rc.top && y < i.rc.bottom)
+            .map(|i| i.act)
+    }
+
+    /// Возвращает true, если клавиша обработана.
+    fn key(&mut self, vk: u16) -> bool {
+        match vk {
+            VK_TAB => {
+                // None — поле ссылки, дальше по кругу все доступные кнопки
+                let mut order = vec![None];
+                order.extend(self.items().into_iter().filter(|i| i.enabled).map(|i| Some(i.act)));
+                let at = order.iter().position(|x| *x == self.focus).unwrap_or(0);
+                let step = if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 { order.len() - 1 } else { 1 };
+                self.focus = order[(at + step) % order.len()];
+                unsafe { SetFocus(if self.focus.is_some() { self.hwnd } else { self.edit }) };
+                self.redraw();
+                true
+            }
+            VK_RETURN => {
+                self.act(self.focus.unwrap_or(Act::Go));
+                true
+            }
+            VK_SPACE if self.focus.is_some() => {
+                self.act(self.focus.unwrap());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn save(&self) {
+        let s = format!(
+            "audio={}\nheight={}\nvideo={}\nsound={}\nbitrate={}\nfolder={}\n",
+            self.audio as u8, self.height, VIDEO[self.video_fmt], AUDIO[self.audio_fmt], self.bitrate, self.folder.display()
+        );
+        let _ = fs::write(self.data.join("settings.txt"), s);
+    }
+
+    fn load(&mut self) {
+        let s = fs::read_to_string(self.data.join("settings.txt")).unwrap_or_default();
+        for (k, v) in s.lines().filter_map(|l| l.split_once('=')) {
+            let n = v.parse::<u32>().unwrap_or(0);
+            match k {
+                "audio" => self.audio = n == 1,
+                "height" if HEIGHTS.iter().any(|h| h.0 == n) => self.height = n,
+                "bitrate" if BITRATES.iter().any(|b| b.0 == n) => self.bitrate = n,
+                "video" => self.video_fmt = VIDEO.iter().position(|f| *f == v).unwrap_or(0),
+                "sound" => self.audio_fmt = AUDIO.iter().position(|f| *f == v).unwrap_or(0),
+                // на другом компьютере папки может не быть, тогда остаются «Загрузки»
+                "folder" if PathBuf::from(v).is_dir() => self.folder = v.into(),
+                _ => {}
+            }
+        }
+    }
+}
+
+unsafe fn from_ptr(p: *const u16) -> String {
+    let n = (0..).take_while(|i| *p.add(*i) != 0).count();
+    String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+}
+
+fn clipboard(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(13); // CF_UNICODETEXT
+        let p = if h != 0 { GlobalLock(h as *mut c_void) as *const u16 } else { null() };
+        let s = (!p.is_null()).then(|| from_ptr(p));
+        if !p.is_null() {
+            GlobalUnlock(h as *mut c_void);
+        }
+        CloseClipboard();
+        s
+    }
+}
+
+fn downloads() -> PathBuf {
+    unsafe {
+        let mut p = null_mut();
+        let found = SHGetKnownFolderPath(&FOLDERID_Downloads, 0, 0, &mut p) == 0;
+        let path = if found { from_ptr(p) } else { "C:\\".into() };
+        CoTaskMemFree(p as *const c_void);
+        path.into()
+    }
+}
+
+/// Системный диалог выбора папки (IFileOpenDialog). В windows-sys нет
+/// COM-интерфейсов, поэтому методы вызываются по номеру в таблице.
+fn pick_folder(owner: HWND) -> Option<PathBuf> {
+    type Obj = *mut c_void;
+    unsafe fn method<F: Copy>(o: Obj, index: usize) -> F {
+        std::mem::transmute_copy(&*(*(o as *const *const usize)).add(index))
+    }
+    const CLSID: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0xdc1c5a9c_e88a_4dde_a5a1_60f82a20aef7);
+    const IID: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0xd57c7288_d4ad_4768_be02_9d969532d960);
+    type Release = unsafe extern "system" fn(Obj) -> u32;
+    unsafe {
+        let mut dlg: Obj = null_mut();
+        if CoCreateInstance(&CLSID, null_mut(), CLSCTX_INPROC_SERVER, &IID, &mut dlg) < 0 {
+            return None;
+        }
+        // SetOptions: FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM
+        method::<unsafe extern "system" fn(Obj, u32) -> i32>(dlg, 9)(dlg, 0x60);
+        let title = wide("Куда сохранять файлы");
+        method::<unsafe extern "system" fn(Obj, *const u16) -> i32>(dlg, 17)(dlg, title.as_ptr());
+        let mut path = None;
+        if method::<unsafe extern "system" fn(Obj, HWND) -> i32>(dlg, 3)(dlg, owner) >= 0 {
+            let mut item: Obj = null_mut();
+            if method::<unsafe extern "system" fn(Obj, *mut Obj) -> i32>(dlg, 20)(dlg, &mut item) >= 0 {
+                let mut name: *mut u16 = null_mut();
+                // GetDisplayName(SIGDN_FILESYSPATH)
+                if method::<unsafe extern "system" fn(Obj, u32, *mut *mut u16) -> i32>(item, 5)(item, 0x8005_8000, &mut name) >= 0 {
+                    path = Some(from_ptr(name).into());
+                    CoTaskMemFree(name as *const c_void);
+                }
+                method::<Release>(item, 2)(item);
+            }
+        }
+        method::<Release>(dlg, 2)(dlg);
+        path
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+    if app.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    match msg {
+        WM_PAINT => {
+            let mut ps = std::mem::zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let (w, h) = ((*app).px(W), (*app).px(H));
+            let mem = CreateCompatibleDC(dc);
+            let bmp = CreateCompatibleBitmap(dc, w, h);
+            let old = SelectObject(mem, bmp);
+            (*app).paint(mem);
+            BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+            SetTextColor(wp as HDC, if (*app).busy { MUTED } else { WHITE });
+            SetBkColor(wp as HDC, BLACK);
+            (*app).black
+        }
+        WM_COMMAND => {
+            let code = (wp >> 16) as u32;
+            if code == EN_SETFOCUS || code == EN_KILLFOCUS {
+                if code == EN_SETFOCUS {
+                    (*app).focus = None;
+                }
+                (*app).redraw();
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            let h = (*app).hit(lp);
+            if h != (*app).hover {
+                (*app).hover = h;
+                (*app).redraw();
+            }
+            let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+            TrackMouseEvent(&mut t);
+            0
+        }
+        WM_MOUSELEAVE => {
+            (*app).hover = None;
+            (*app).redraw();
+            0
+        }
+        WM_LBUTTONDOWN => {
+            if let Some(a) = (*app).hit(lp) {
+                (*app).focus = None;
+                (*app).act(a);
+            }
+            0
+        }
+        WM_WORKER => {
+            (*app).on_worker();
+            0
+        }
+        WM_DPICHANGED => {
+            (*app).dpi = (wp & 0xFFFF) as i32;
+            let r = &*(lp as *const RECT);
+            SetWindowPos(hwnd, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            (*app).make_fonts();
+            (*app).redraw();
+            0
+        }
+        WM_ACTIVATE => {
+            if wp & 0xFFFF != 0 && (*app).focus.is_none() {
+                SetFocus((*app).edit);
+            }
+            0
+        }
+        WM_DESTROY => {
+            engine::cancel();
+            // даём рабочему потоку удалить временные файлы
+            if (*app).busy {
+                for _ in 0..40 {
+                    if SHARED.lock().unwrap().result.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+fn main() {
+    engine::init();
+    let data = engine::data_dir();
+    unsafe {
+        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let inst = GetModuleHandleW(null());
+        let class = wide("SkachokWindow");
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(wndproc);
+        wc.hInstance = inst;
+        wc.lpszClassName = class.as_ptr();
+        wc.hIcon = LoadIconW(inst, 1 as *const u16);
+        wc.hCursor = LoadCursorW(0, IDC_ARROW);
+        RegisterClassW(&wc);
+
+        let dpi = GetDpiForSystem() as i32;
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let mut r = rect(0, 0, (W * dpi + 48) / 96, (H * dpi + 48) / 96);
+        AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi as u32);
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+        let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+        let hwnd = CreateWindowExW(0, class.as_ptr(), wide("Skachok").as_ptr(), style, x, y, w, h, 0, 0, inst, null());
+        let (dark, caption) = (1i32, BLACK);
+        DwmSetWindowAttribute(hwnd, 20, &dark as *const _ as _, 4); // тёмный заголовок
+        DwmSetWindowAttribute(hwnd, 35, &caption as *const _ as _, 4); // чёрный, Windows 11
+        let edit = CreateWindowExW(0, wide("EDIT").as_ptr(), null(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, 0, 0, 10, 10, hwnd, 0, inst, null());
+        SendMessageW(edit, EM_SETCUEBANNER, 1, wide("Ссылка на видео или музыку").as_ptr() as isize);
+        SendMessageW(edit, EM_SETLIMITTEXT, 4000, 0);
+
+        let app = Box::leak(Box::new(App {
+            hwnd, edit, dpi: GetDpiForWindow(hwnd) as i32, font: 0, small: 0, bold: 0,
+            black: CreateSolidBrush(BLACK),
+            audio: false, height: 1080, video_fmt: 0, audio_fmt: 0, bitrate: 192,
+            folder: downloads(), data: data.clone(), busy: false,
+            status: "Вставь ссылку и нажми «Скачать»".into(),
+            last: None, hover: None, focus: None,
+        }));
+        app.load();
+        app.make_fonts();
+        let app = app as *mut App;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
+        ShowWindow(hwnd, SW_SHOW);
+        SetFocus(edit);
+        std::thread::spawn(move || engine::update(&data));
+
+        let mut m: MSG = std::mem::zeroed();
+        while GetMessageW(&mut m, 0, 0, 0) > 0 {
+            if m.message == WM_KEYDOWN && (m.hwnd == hwnd || m.hwnd == edit) && (*app).key(m.wParam as u16) {
+                continue;
+            }
+            // Enter в однострочном поле иначе издаёт системный звук
+            if m.message == WM_CHAR && (m.wParam == 13 || m.wParam == 9) {
+                continue;
+            }
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    engine::shutdown();
+}

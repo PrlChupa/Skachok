@@ -1,0 +1,5 @@
+target/
+SkachokData/
+dist/
+*.exe
+.env
