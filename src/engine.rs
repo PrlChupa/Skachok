@@ -49,6 +49,10 @@ pub enum Event {
     Progress(f32),
 }
 
+/// Тестам нужны ещё и локальные файлы.
+const PROTO: &str = if cfg!(test) { "=https,file" } else { "=https" };
+pub const RELEASES: &str = "https://github.com/PrlChupa/Skachok/releases";
+
 /// Папка данных рядом с exe; если туда нельзя писать — в профиле пользователя.
 pub fn data_dir() -> PathBuf {
     let near = env::current_exe().ok().and_then(|p| Some(p.parent()?.join("SkachokData")));
@@ -146,7 +150,7 @@ fn fetch(task: &Task, url: &str, to: &Path, size_mb: f32, name: &str, ev: &dyn F
     let _ = fs::remove_file(to);
     let mut child = task.spawn(
         Command::new(system("curl.exe"))
-            .args(["-q", "-fsSL", "--retry", "3", "--connect-timeout", "20", "--proto", "=https", "--proto-redir", "=https", "-o"])
+            .args(["-q", "-fsSL", "--retry", "3", "--connect-timeout", "20", "--proto", PROTO, "--proto-redir", "=https", "-o"])
             .arg(to).arg(url).stdout(Stdio::null()).stderr(Stdio::null()),
     )?;
     let status = loop {
@@ -267,6 +271,56 @@ pub fn update(data: &Path) {
     if !fresh && dir.join("yt-dlp/yt-dlp.exe").exists() {
         let _ = install_ytdlp(&Task::new(), &dir, &|_| ());
     }
+}
+
+/// Пока идёт подмена exe, выходить из программы нельзя.
+pub static SWAP: Mutex<()> = Mutex::new(());
+
+fn aside(exe: &Path, ext: &str) -> PathBuf {
+    let mut name = exe.as_os_str().to_owned();
+    name.push(ext);
+    name.into()
+}
+
+/// Удаляет то, что осталось от прошлого обновления.
+pub fn clean_update(exe: &Path) {
+    let _ = fs::remove_file(aside(exe, ".old"));
+    let _ = fs::remove_file(aside(exe, ".new"));
+}
+
+/// Обновляет саму программу. В каждом релизе лежит latest.txt: «версия sha256».
+/// Запущенный exe нельзя перезаписать, но можно переименовать, поэтому новая
+/// версия встаёт на его место и начинает работать при следующем запуске.
+/// Возвращает установленную версию или None, если обновлять нечего.
+pub fn self_update(releases: &str, current: &str, exe: &Path) -> Result<Option<String>, String> {
+    let task = Task::new();
+    let version = |v: &str| -> Option<Vec<u32>> {
+        let n: Option<Vec<u32>> = v.split('.').map(|x| x.parse().ok()).collect();
+        n.filter(|n| n.len() == 3)
+    };
+    let (new, old) = (aside(exe, ".new"), aside(exe, ".old"));
+    let info = fetch(&task, &format!("{releases}/latest/download/latest.txt"), &new, 1.0, "latest.txt", &|_| ());
+    let _ = fs::remove_file(&new);
+    let info = String::from_utf8_lossy(&info?).into_owned();
+    let (tag, hash) = info.trim().split_once(' ').ok_or("Неверный latest.txt")?;
+    if version(tag).ok_or("Неверная версия")? <= version(current).unwrap_or_default() {
+        return Ok(None);
+    }
+    fetch_checked(&task, &format!("{releases}/download/v{tag}/Skachok.exe"), hash.trim(), &new, 1.0, "Skachok", &|_| ())?;
+    let _guard = SWAP.lock();
+    let fail = |e: std::io::Error| {
+        let _ = fs::remove_file(&new);
+        e.to_string()
+    };
+    if old.exists() {
+        fs::remove_file(&old).map_err(fail)?;
+    }
+    fs::rename(exe, &old).map_err(fail)?;
+    if let Err(e) = fs::rename(&new, exe) {
+        let _ = fs::rename(&old, exe); // вернуть как было
+        return Err(fail(e));
+    }
+    Ok(Some(tag.to_string()))
 }
 
 fn is_youtube(url: &str) -> bool {
@@ -525,6 +579,43 @@ fn explain(err: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updates_itself() {
+        let dir = env::temp_dir().join(format!("skachok-update-{}", std::process::id()));
+        let (rel, app) = (dir.join("releases"), dir.join("app"));
+        let exe = app.join("Мой Skachok (1).exe");
+        for d in [&rel.join("latest/download"), &rel.join("download/v1.10.0"), &app] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let url = format!("file:///{}", rel.display()).replace('\\', "/");
+        let publish = |s: &str| fs::write(rel.join("latest/download/latest.txt"), s).unwrap();
+        let state = || (fs::read_to_string(&exe).unwrap(), fs::read_dir(&app).unwrap().count());
+        fs::write(&exe, "старый").unwrap();
+        fs::write(rel.join("download/v1.10.0/Skachok.exe"), "новый").unwrap();
+        let hash = sha256("новый".as_bytes());
+
+        // релиза нет, мусор вместо версии, та же и более старая версия, чужая контрольная сумма
+        assert!(self_update(&url, "1.9.0", &exe).is_err());
+        for (text, ok) in [
+            ("<html>".to_string(), false), ("1.10 abc".into(), false), (format!("1.10.0 {}", "0".repeat(64)), false),
+            (format!("1.9.0 {hash}"), true), (format!("1.8.7 {hash}"), true),
+        ] {
+            publish(&text);
+            let r = self_update(&url, "1.9.0", &exe);
+            assert_eq!(r.is_ok(), ok, "{text}");
+            assert_eq!(r.ok().flatten(), None);
+            assert_eq!(state(), ("старый".into(), 1), "{text}");
+        }
+
+        // 1.10.0 новее 1.9.0, хотя по алфавиту меньше
+        publish(&format!("1.10.0 {hash}\n"));
+        assert_eq!(self_update(&url, "1.9.0", &exe).unwrap().as_deref(), Some("1.10.0"));
+        assert_eq!(state(), ("новый".into(), 2));
+        clean_update(&exe);
+        assert_eq!(state(), ("новый".into(), 1));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     /// Настоящие скачивания: cargo test --release -- --ignored --nocapture
     /// TEST_ONLY=mp4:2160,mkv:720 оставляет только нужные, чтобы гонять части параллельно.

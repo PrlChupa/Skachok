@@ -3,7 +3,7 @@
 Компоненты берутся из dist/SkachokData/engine, личные настройки в архив не попадают.
 Тексты лицензий лежат в target/pack.
 """
-import pathlib, zipfile
+import hashlib, pathlib, re, zipfile
 
 root = pathlib.Path(__file__).parent.parent
 dist, engine, pack = root / "dist", root / "dist/SkachokData/engine", root / "target/pack"
@@ -40,3 +40,9 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         z.write(pack / f, "Skachok/licenses/" + f)
     print(len(z.namelist()), "файлов")
 print(out.stat().st_size // 1048576, "МБ")
+
+# По этому файлу программа узнаёт о новой версии: его надо приложить к релизу
+version = re.search(r'^version = "(.+)"', (root / "Cargo.toml").read_text("utf-8"), re.M)[1]
+digest = hashlib.sha256((dist / "Skachok.exe").read_bytes()).hexdigest()
+(dist / "latest.txt").write_text(f"{version} {digest}\n", "utf-8", newline="\n")
+print("latest.txt:", version, digest)

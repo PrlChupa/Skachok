@@ -721,6 +721,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
+            // подмена exe должна закончиться до выхода, а новая — не начаться
+            std::mem::forget(engine::SWAP.lock());
             PostQuitMessage(0);
             0
         }
@@ -773,6 +775,12 @@ fn main() {
         ShowWindow(hwnd, SW_SHOW);
         SetFocus(edit);
         std::thread::spawn(move || {
+            if let Ok(exe) = std::env::current_exe() {
+                engine::clean_update(&exe);
+                if let Ok(Some(v)) = engine::self_update(engine::RELEASES, env!("CARGO_PKG_VERSION"), &exe) {
+                    SetWindowTextW(hwnd, wide(&format!("Skachok: перезапусти для версии {v}")).as_ptr());
+                }
+            }
             // не отбираем сеть и диск у первого поиска
             std::thread::sleep(Duration::from_secs(15));
             engine::update(&data)

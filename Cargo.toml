@@ -1,6 +1,6 @@
 [package]
 name = "skachok"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Портативная программа для скачивания видео и музыки по ссылке"
 build = "build.rs"
