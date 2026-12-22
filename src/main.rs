@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 //! Окно программы: чистый Win32 и GDI, без фреймворков, чтобы exe был маленьким.
+mod bar;
 mod engine;
 mod lang;
 
@@ -12,14 +13,14 @@ use std::{
     process::Command,
     ptr::{null, null_mut},
     sync::{
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
+    Graphics::{Dwm::{DwmFlush, DwmSetWindowAttribute}, Gdi::*},
     System::{Com::*, DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*},
     UI::{
         Controls::*,
@@ -37,8 +38,8 @@ const RIGHT: i32 = W - PAD;
 const LABELS: i32 = 104; // где начинаются переключатели
 const FIELD: i32 = RIGHT - 184; // правый край поля ссылки
 const WM_WORKER: u32 = WM_APP + 1;
+const WM_FRAME: u32 = WM_APP + 2;
 const TIMER_LINK: usize = 1;
-
 
 const BLACK: u32 = 0x000000;
 const WHITE: u32 = 0xFFFFFF;
@@ -46,6 +47,9 @@ const LINE: u32 = 0x4A4A4A;
 const HOVER: u32 = 0x242424;
 const MUTED: u32 = 0xA0A0A0;
 const OFF: u32 = 0x6A6A6A;
+
+const START: u32 = DT_SINGLELINE | DT_VCENTER;
+const MID: u32 = START | DT_CENTER;
 
 const VIDEO: [&str; 3] = ["mp4", "mkv", "webm"];
 const AUDIO: [&str; 4] = ["mp3", "m4a", "opus", "wav"];
@@ -76,6 +80,33 @@ fn work(hwnd: HWND, task: Arc<Task>, job: impl FnOnce(&Task, &dyn Fn(Event)) -> 
         }));
         send(last);
         ACTIVE.fetch_sub(1, SeqCst);
+    });
+}
+
+/// Полоса сейчас движется.
+static MOVING: AtomicBool = AtomicBool::new(false);
+/// Окно ещё не нарисовало прошлый кадр.
+static FRAME: AtomicBool = AtomicBool::new(false);
+
+/// Шлёт окну кадры в такт экрану, пока полоса движется.
+fn animate(hwnd: HWND) {
+    if MOVING.swap(true, SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        while MOVING.load(SeqCst) {
+            let t = Instant::now();
+            unsafe {
+                if IsIconic(hwnd) != 0 {
+                    std::thread::sleep(Duration::from_millis(200));
+                } else if DwmFlush() != 0 || t.elapsed() < Duration::from_millis(3) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if !FRAME.swap(true, SeqCst) {
+                    PostMessageW(hwnd, WM_FRAME, 0, 0);
+                }
+            }
+        }
     });
 }
 
@@ -132,7 +163,11 @@ struct App {
     busy: bool,
     lookup: Option<Lookup>,
     download: Option<Arc<Task>>,
-    progress: f32,
+    bar: bar::Bar,
+    /// когда нарисован прошлый кадр полосы
+    frame: Instant,
+    /// файл готов, полоса доезжает до конца
+    ready: Option<PathBuf>,
     status: String,
     last: Option<PathBuf>,
     hover: Option<Act>,
@@ -269,68 +304,110 @@ impl App {
         self.fill(dc, rect(r.right - t, r.top, r.right, r.bottom), color);
     }
 
-    fn paint(&self, dc: HDC) {
-        const LEFT: u32 = DT_SINGLELINE | DT_VCENTER;
-        const MID: u32 = DT_SINGLELINE | DT_VCENTER | DT_CENTER;
+    /// `all` — рисовать всё окно, иначе только полосу загрузки.
+    fn paint(&self, dc: HDC, all: bool) {
         unsafe { SetBkMode(dc, TRANSPARENT as i32) };
         self.fill(dc, self.scaled(rect(0, 0, W, H)), BLACK);
+        if all {
+            self.paint_settings(dc);
+        }
+        self.paint_bar(dc);
+        for it in self.items() {
+            if !all && it.act != Act::Go && it.act != Act::Cancel {
+                continue;
+            }
+            self.paint_item(dc, &it);
+        }
+        if all {
+            let r = self.scaled(rect(PAD, 336, RIGHT - 52, 378));
+            self.text(dc, &self.status, r, self.small, MUTED, DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL);
+        }
+    }
+
+    fn paint_settings(&self, dc: HDC) {
         let editing = unsafe { GetFocus() } == self.edit;
         self.frame(dc, self.scaled(rect(PAD, 24, FIELD, 68)), if editing { WHITE } else { LINE }, 1);
 
-        let label = |s: &str, y: i32| self.text(dc, s, self.scaled(rect(PAD, y, LABELS, y + 32)), self.font, MUTED, LEFT);
+        let label = |s: &str, y: i32| self.text(dc, s, self.scaled(rect(PAD, y, LABELS, y + 32)), self.font, MUTED, START);
         label(&tr!("Формат", "Format"), 136);
         label(&if self.audio { tr!("Битрейт", "Bitrate") } else { tr!("Качество", "Quality") }, 180);
         label(&tr!("Папка", "Folder"), 224);
         if self.audio && self.audio_fmt != 0 {
             let s = if AUDIO[self.audio_fmt] == "wav" { tr!("Без сжатия", "Uncompressed") } else { tr!("Максимальный из доступных", "Best available") };
-            self.text(dc, &s, self.scaled(rect(LABELS, 180, RIGHT, 212)), self.font, WHITE, LEFT);
+            self.text(dc, &s, self.scaled(rect(LABELS, 180, RIGHT, 212)), self.font, WHITE, START);
         }
         let name = self.folder.file_name().map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.folder.to_string_lossy().into_owned());
-        self.text(dc, &name, self.scaled(rect(LABELS, 224, RIGHT - 188, 256)), self.font, WHITE, LEFT | DT_END_ELLIPSIS);
+        self.text(dc, &name, self.scaled(rect(LABELS, 224, RIGHT - 188, 256)), self.font, WHITE, START | DT_END_ELLIPSIS);
+    }
 
-        for it in self.items() {
-            let hot = it.enabled && self.hover == Some(it.act);
-            let (bg, fg) = match (it.selected, it.enabled) {
-                (true, true) => (if hot { 0xDCDCDC } else { WHITE }, BLACK),
-                (true, false) => (OFF, BLACK),
-                (false, true) => (if hot { HOVER } else { BLACK }, WHITE),
-                (false, false) => (BLACK, OFF),
-            };
-            self.fill(dc, it.rc, bg);
-            if !it.selected {
-                self.frame(dc, it.rc, LINE, 1);
+    fn paint_bar(&self, dc: HDC) {
+        let morph = self.bar.morph();
+        if self.bar.visible() {
+            let (w, h, dots) = self.bar.draw(self.dpi as f32 / 96.0);
+            let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            (info.bmiHeader.biWidth, info.bmiHeader.biHeight) = (w, -h); // строки сверху вниз
+            (info.bmiHeader.biPlanes, info.bmiHeader.biBitCount) = (1, 32);
+            unsafe {
+                SetDIBitsToDevice(dc, self.px(bar::LEFT), self.px(bar::TOP), w as u32, h as u32, 0, 0, 0, h as u32, dots.as_ptr() as _, &info, DIB_RGB_COLORS);
             }
-            let font = if matches!(it.act, Act::Go | Act::Cancel) { self.bold } else { self.font };
-            self.text(dc, &it.label, it.rc, font, fg, MID);
-            if self.focus == Some(it.act) {
-                let g = self.px(3);
-                let r = rect(it.rc.left + g, it.rc.top + g, it.rc.right - g, it.rc.bottom - g);
-                self.frame(dc, r, if it.selected { BLACK } else { WHITE }, 2);
+            let light = ((morph - 0.7) / 0.3).clamp(0.0, 1.0);
+            if light > 0.0 {
+                let color = (light * 255.0) as u32 * 0x010101;
+                self.text(dc, &format!("{}%", self.bar.percent()), self.scaled(rect(PAD, 284, PAD + 56, 324)), self.bold, color, START);
             }
         }
+    }
 
-        if self.busy {
-            let part = self.progress;
-            let bar = self.scaled(rect(PAD, 276, RIGHT - 104, 324));
-            let edge = bar.left + ((bar.right - bar.left) as f32 * part) as i32;
-            let percent = format!("{}%", (part * 100.0) as i32);
-            self.frame(dc, bar, LINE, 1);
-            // подпись белая на чёрном и чёрная на белом: рисуем дважды с отсечением
-            for (l, r, color) in [(edge, bar.right, WHITE), (bar.left, edge, BLACK)] {
-                unsafe {
-                    SaveDC(dc);
-                    IntersectClipRect(dc, l, bar.top, r, bar.bottom);
-                }
-                if color == BLACK {
-                    self.fill(dc, bar, WHITE);
-                }
-                self.text(dc, &percent, bar, self.bold, color, MID);
-                unsafe { RestoreDC(dc, -1) };
+    fn paint_item(&self, dc: HDC, it: &Item) {
+        if it.act == Act::Go && self.bar.visible() {
+            // линия разворачивается обратно в кнопку, надпись проступает в конце
+            let color = ((self.bar.morph() * 2.5).min(1.0) * 255.0) as u32 * 0x010101;
+            if color != WHITE {
+                self.text(dc, &it.label, it.rc, self.bold, color, MID);
+            }
+            return;
+        }
+        let hot = it.enabled && self.hover == Some(it.act);
+        let (bg, fg) = match (it.selected, it.enabled) {
+            (true, true) => (if hot { 0xDCDCDC } else { WHITE }, BLACK),
+            (true, false) => (OFF, BLACK),
+            (false, true) => (if hot { HOVER } else { BLACK }, WHITE),
+            (false, false) => (BLACK, OFF),
+        };
+        self.fill(dc, it.rc, bg);
+        if !it.selected {
+            self.frame(dc, it.rc, LINE, 1);
+        }
+        let font = if matches!(it.act, Act::Go | Act::Cancel) { self.bold } else { self.font };
+        self.text(dc, &it.label, it.rc, font, fg, MID);
+        if self.focus == Some(it.act) {
+            let g = self.px(3);
+            let r = rect(it.rc.left + g, it.rc.top + g, it.rc.right - g, it.rc.bottom - g);
+            self.frame(dc, r, if it.selected { BLACK } else { WHITE }, 2);
+        }
+    }
+
+    /// Следующий кадр полосы.
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let dt = (now - self.frame).as_secs_f32().min(0.25);
+        self.frame = now;
+        self.bar.step(dt, self.busy, self.ready.is_some());
+        if self.bar.arrived() {
+            if let Some(f) = self.ready.take() {
+                self.finish(Ok(f));
+                self.redraw();
             }
         }
-        let r = self.scaled(rect(PAD, 336, RIGHT - 52, 378));
-        self.text(dc, &self.status, r, self.small, MUTED, DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL);
+        if !self.busy && !self.bar.visible() {
+            MOVING.store(false, SeqCst);
+        }
+        unsafe {
+            InvalidateRect(self.hwnd, &self.scaled(rect(PAD, bar::TOP, RIGHT, bar::BOTTOM)), 0);
+            UpdateWindow(self.hwnd);
+        }
     }
 
     fn act(&mut self, a: Act) {
@@ -373,6 +450,11 @@ impl App {
                 let _ = c.spawn();
             }
             Act::Go => self.start(),
+            Act::Cancel if self.ready.is_some() => {
+                // отменять уже нечего: файл готов
+                let f = self.ready.take().unwrap();
+                self.finish(Ok(f));
+            }
             Act::Cancel => {
                 self.status = tr!("Отменяю", "Cancelling").into();
                 match &self.download {
@@ -411,7 +493,7 @@ impl App {
         }
         self.drop_lookup();
         let task = Arc::new(Task::new());
-        self.progress = 0.0;
+        self.bar.target = 0.0;
         self.status = tr!("Ищу ролик", "Looking up the link").into();
         let (data, link) = (self.data.clone(), url.clone());
         work(self.hwnd, task.clone(), move |t, ev| Msg::Found(engine::lookup(t, &link, &data, ev)));
@@ -450,6 +532,12 @@ impl App {
         };
         self.busy = true;
         self.focus = None;
+        self.bar.reset();
+        let mut on = 1i32;
+        unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on as *mut _ as _, 0) };
+        self.bar.calm = on == 0;
+        self.frame = Instant::now();
+        animate(self.hwnd);
         unsafe { SendMessageW(self.edit, EM_SETREADONLY, 1, 0) };
         self.find(url);
         self.begin();
@@ -467,7 +555,7 @@ impl App {
             folder: self.folder.clone(),
         };
         let (info, data, task) = (info.clone(), self.data.clone(), Arc::new(Task::new()));
-        self.progress = 0.0;
+        self.bar.target = 0.0;
         self.status = tr!("Начинаю загрузку", "Starting the download").into();
         self.download = Some(task.clone());
         work(self.hwnd, task, move |t, ev| Msg::Done(engine::download(t, &req, &info, &data, ev)));
@@ -506,7 +594,7 @@ impl App {
             }
             match m {
                 Msg::Status(s) => self.status = s,
-                Msg::Progress(p) => self.progress = p,
+                Msg::Progress(p) => self.bar.target = p,
                 Msg::Found(Ok(info)) => {
                     self.status = describe(&info);
                     if let Some(l) = &mut self.lookup {
@@ -520,6 +608,10 @@ impl App {
                 Msg::Found(Err(e)) => {
                     self.drop_lookup();
                     self.status = e;
+                }
+                Msg::Done(Ok(f)) => {
+                    self.bar.target = 1.0;
+                    self.ready = Some(f);
                 }
                 Msg::Done(r) => self.finish(r),
             }
@@ -674,7 +766,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let mem = CreateCompatibleDC(dc);
             let bmp = CreateCompatibleBitmap(dc, w, h);
             let old = SelectObject(mem, bmp);
-            (*app).paint(mem);
+            let r = ps.rcPaint;
+            let all = r.top < (*app).px(bar::TOP) || r.bottom > (*app).px(bar::BOTTOM);
+            (*app).paint(mem, all);
             BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
             SelectObject(mem, old);
             DeleteObject(bmp);
@@ -727,6 +821,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             KillTimer(hwnd, TIMER_LINK);
             (*app).link_changed();
+            0
+        }
+        WM_FRAME => {
+            FRAME.store(false, SeqCst);
+            (*app).tick();
             0
         }
         WM_WORKER => {
@@ -802,7 +901,7 @@ fn main() {
             black: CreateSolidBrush(BLACK),
             audio: false, height: 1080, video_fmt: 0, audio_fmt: 0, bitrate: 192,
             folder: downloads(), data: data.clone(), own_language: false, busy: false,
-            lookup: None, download: None, progress: 0.0,
+            lookup: None, download: None, bar: bar::Bar::default(), frame: Instant::now(), ready: None,
             status: hint(),
             last: None, hover: None, focus: None,
         }));

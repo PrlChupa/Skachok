@@ -252,13 +252,24 @@ fn ensure(task: &Task, dir: &Path, ev: &dyn Fn(Event)) -> Result<(), String> {
     let _guard = INSTALL.lock();
     task.check()?;
     fs::create_dir_all(dir).map_err(|e| tr!("Не могу создать папку: {e}", "Could not create the folder: {e}"))?;
-    if !dir.join("yt-dlp/yt-dlp.exe").exists() {
-        install_ytdlp(task, dir, ev)?;
+    let size = |file: &str, mb: f32| if dir.join(file).exists() { 0.0 } else { mb };
+    let files = [(QJS, "qjs.exe", 1.5, "QuickJS"), (FFMPEG, "ffmpeg.exe", 28.0, "ffmpeg")];
+    let first = size("yt-dlp/yt-dlp.exe", 22.0);
+    let all = first + files.iter().map(|f| size(f.1, f.2)).sum::<f32>();
+    // одна полоса на все компоненты, а не своя на каждый
+    let share = |from: f32, mb: f32| move |e| ev(match e {
+        Event::Progress(p) => Event::Progress((from + p * mb) / all),
+        e => e,
+    });
+    if first > 0.0 {
+        install_ytdlp(task, dir, &share(0.0, first))?;
     }
-    for ((url, hash), file, mb, name) in [(QJS, "qjs.exe", 1.5, "QuickJS"), (FFMPEG, "ffmpeg.exe", 28.0, "ffmpeg")] {
+    let mut from = first;
+    for ((url, hash), file, mb, name) in files {
         let dest = dir.join(file);
         if !dest.exists() {
-            install(task, url, hash, &dest, mb, name, ev)?;
+            install(task, url, hash, &dest, mb, name, &share(from, mb))?;
+            from += mb;
         }
     }
     Ok(())
@@ -413,7 +424,7 @@ fn arguments(r: &Request, tmp: &Path) -> Vec<String> {
     let mut a: Vec<String> = [
         "--windows-filenames", "--no-mtime", "--embed-metadata", "--force-overwrites",
         "--newline", "--progress", "--no-simulate", "-N", "8", "--retries", "5",
-        "--progress-template", "download:@P|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(info.vcodec)s",
+        "--progress-template", "download:@P|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(info.vcodec)s|%(info.filesize)s|%(info.playlist_index)s|%(info.n_entries)s",
         "--progress-template", "postprocess:@M",
         "--print", "before_dl:@T|%(title)s|%(height)s", "--print", "after_move:@F|%(filepath)s",
     ].map(String::from).to_vec();
@@ -487,6 +498,8 @@ fn run(task: &Task, r: &Request, info: &Info, data: &Path, tmp: &Path, ev: &dyn 
     let mut out = BufReader::new(child.stdout.take().unwrap());
     let mut buf = vec![];
     let mut quality = String::new();
+    let mut meter = Meter::default();
+    let mut told: Option<(Instant, bool)> = None;
     loop {
         buf.clear();
         if out.read_until(b'\n', &mut buf).unwrap_or(0) == 0 {
@@ -503,23 +516,31 @@ fn run(task: &Task, r: &Request, info: &Info, data: &Path, tmp: &Path, ev: &dyn 
                 }
             }
         } else if line.starts_with("@M") {
-            ev(Event::Progress(1.0));
+            ev(Event::Progress(meter.item_done()));
             ev(Event::Status(if r.audio { tr!("Сохраняю звук", "Saving the audio") } else { tr!("Собираю видео", "Putting the video together") }.into()));
         } else if let Some(p) = line.strip_prefix("@P|") {
             let f: Vec<&str> = p.split('|').collect();
             let num = |i: usize| f.get(i).and_then(|x| x.parse::<f64>().ok());
-            let (Some(done), total) = (num(0), num(1).or(num(2)).unwrap_or(0.0)) else { continue };
+            // оценка (2) скачет при нескольких соединениях, точный размер (4) обычно известен заранее
+            let (Some(done), total) = (num(0), num(4).or(num(1)).or(num(2)).unwrap_or(0.0)) else { continue };
             let sound = f.get(3) == Some(&"none");
             let part = if total > 0.0 { (done / total).min(1.0) as f32 } else { 0.0 };
             // видео и звук идут отдельными файлами: 0–90% и 90–100%
-            ev(Event::Progress(if r.audio { part } else if sound { 0.9 + part * 0.1 } else { part * 0.9 }));
+            let part = if r.audio { part } else if sound { 0.9 + part * 0.1 } else { part * 0.9 };
+            ev(Event::Progress(meter.update(part, num(5).zip(num(6)))));
+            let v = speed.update(done);
+            // чаще цифры всё равно не прочитать
+            if told.is_some_and(|(t, s)| s == sound && t.elapsed() < Duration::from_millis(200)) {
+                continue;
+            }
+            told = Some((Instant::now(), sound));
             let what = if r.audio || sound { tr!("Звук", "Audio") } else { tr!("Видео{quality}", "Video{quality}") };
             let mb = |x: f64| {
                 let n = format!("{:.1}", x / 1048576.0);
                 if crate::lang::english() { n } else { n.replace('.', ",") }
             };
             let mut s = tr!("{what}: {} из {} МБ", "{what}: {} of {} MB", mb(done), mb(total));
-            if let Some(v) = speed.update(done) {
+            if let Some(v) = v {
                 s += &tr!(", {} МБ/с", ", {} MB/s", mb(v));
             }
             ev(Event::Status(s));
@@ -530,6 +551,33 @@ fn run(task: &Task, r: &Request, info: &Info, data: &Path, tmp: &Path, ev: &dyn 
     match file {
         Some(f) if status.success() => Ok(f),
         _ => Err(explain(&String::from_utf8_lossy(&errors))),
+    }
+}
+
+/// Общая доля загрузки, которая никогда не идёт назад.
+struct Meter {
+    whole: f32,
+    /// номер ролика и сколько их в плейлисте
+    item: (f32, f32),
+}
+
+impl Default for Meter {
+    fn default() -> Self {
+        Meter { whole: 0.0, item: (1.0, 1.0) }
+    }
+}
+
+impl Meter {
+    fn update(&mut self, part: f32, item: Option<(f64, f64)>) -> f32 {
+        if let Some((i, n)) = item.filter(|(i, n)| *i >= 1.0 && n >= i) {
+            self.item = (i as f32, n as f32);
+        }
+        self.whole = self.whole.max((self.item.0 - 1.0 + part) / self.item.1);
+        self.whole
+    }
+
+    fn item_done(&mut self) -> f32 {
+        self.update(1.0, None)
     }
 }
 
@@ -585,6 +633,18 @@ fn explain(err: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_never_goes_back() {
+        let mut m = Meter::default();
+        let list = |i: f64| Some((i, 4.0));
+        assert_eq!(m.update(0.5, None), 0.5);
+        assert_eq!(m.update(0.3, None), 0.5);
+        assert_eq!(m.item_done(), 1.0);
+        let mut m = Meter::default();
+        let got = [m.update(0.9, list(1.0)), m.item_done(), m.update(0.0, list(2.0)), m.update(0.5, list(2.0)), m.update(1.0, list(4.0))];
+        assert_eq!(got, [0.225, 0.25, 0.25, 0.375, 1.0]);
+    }
 
     #[test]
     fn updates_itself() {
