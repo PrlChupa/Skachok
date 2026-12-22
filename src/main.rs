@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! Окно программы: чистый Win32 и GDI, без фреймворков, чтобы exe был маленьким.
 mod engine;
+mod lang;
 
 use engine::{Event, Info, Request, Task};
 use std::{
@@ -37,7 +38,7 @@ const LABELS: i32 = 104; // где начинаются переключател
 const FIELD: i32 = RIGHT - 184; // правый край поля ссылки
 const WM_WORKER: u32 = WM_APP + 1;
 const TIMER_LINK: usize = 1;
-const HINT: &str = "Вставь ссылку и нажми «Скачать»";
+
 
 const BLACK: u32 = 0x000000;
 const WHITE: u32 = 0xFFFFFF;
@@ -99,6 +100,7 @@ enum Act {
     Open,
     Go,
     Cancel,
+    Language,
 }
 
 struct Item {
@@ -124,6 +126,8 @@ struct App {
     bitrate: u32,
     folder: PathBuf,
     data: PathBuf,
+    /// язык выбран кнопкой, а не взят из Windows
+    own_language: bool,
     /// нажато «Скачать», работа ещё идёт
     busy: bool,
     lookup: Option<Lookup>,
@@ -133,6 +137,19 @@ struct App {
     last: Option<PathBuf>,
     hover: Option<Act>,
     focus: Option<Act>,
+}
+
+fn describe(info: &Info) -> String {
+    let (title, n) = (&info.title, &info.length);
+    match (n.as_str(), &info.json) {
+        ("", _) => tr!("Нашёл: {title}", "Found: {title}"),
+        (_, Some(_)) => tr!("Нашёл: {title} ({n})", "Found: {title} ({n})"),
+        (_, None) => tr!("Плейлист: {title}, роликов: {n}", "Playlist: {title}, videos: {n}"),
+    }
+}
+
+fn hint() -> String {
+    tr!("Вставь ссылку и нажми «Скачать»", "Paste a link and press Download").into()
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -159,12 +176,12 @@ impl App {
         let mut add = |act, label: &str, rc, selected, enabled| {
             v.push(Item { act, label: label.to_string(), rc: self.scaled(rc), selected, enabled })
         };
-        add(Act::Paste, "Вставить", rect(FIELD, 24, FIELD + 92, 68), false, free);
+        add(Act::Paste, &tr!("Вставить", "Paste"), rect(FIELD, 24, FIELD + 92, 68), false, free);
         let filled = unsafe { GetWindowTextLengthW(self.edit) } > 0;
-        add(Act::Clear, "Очистить", rect(FIELD + 92, 24, RIGHT, 68), false, free && filled);
+        add(Act::Clear, &tr!("Очистить", "Clear"), rect(FIELD + 92, 24, RIGHT, 68), false, free && filled);
         let mid = W / 2;
-        add(Act::Audio(false), "Видео", rect(PAD, 84, mid, 120), !self.audio, free);
-        add(Act::Audio(true), "Музыка", rect(mid, 84, RIGHT, 120), self.audio, free);
+        add(Act::Audio(false), &tr!("Видео", "Video"), rect(PAD, 84, mid, 120), !self.audio, free);
+        add(Act::Audio(true), &tr!("Музыка", "Music"), rect(mid, 84, RIGHT, 120), self.audio, free);
         let cell = |i: usize, n: usize| {
             let w = RIGHT - LABELS;
             (LABELS + w * i as i32 / n as i32, LABELS + w * (i as i32 + 1) / n as i32)
@@ -186,18 +203,26 @@ impl App {
                 add(Act::Bitrate(*b), t, rect(l, 180, r, 212), *b == self.bitrate, free);
             }
         }
-        add(Act::Folder, "Изменить", rect(RIGHT - 176, 224, RIGHT - 88, 256), false, free);
-        add(Act::Open, "Открыть", rect(RIGHT - 80, 224, RIGHT, 256), false, true);
+        add(Act::Folder, &tr!("Изменить", "Change"), rect(RIGHT - 176, 224, RIGHT - 88, 256), false, free);
+        add(Act::Open, &tr!("Открыть", "Open"), rect(RIGHT - 80, 224, RIGHT, 256), false, true);
         if self.busy {
-            add(Act::Cancel, "Отмена", rect(RIGHT - 96, 276, RIGHT, 324), false, true);
+            add(Act::Cancel, &tr!("Отмена", "Cancel"), rect(RIGHT - 96, 276, RIGHT, 324), false, true);
         } else {
-            add(Act::Go, "Скачать", rect(PAD, 276, RIGHT, 324), true, true);
+            add(Act::Go, &tr!("Скачать", "Download"), rect(PAD, 276, RIGHT, 324), true, true);
         }
+        // надпись называет язык, на который переключит кнопка
+        let other = if lang::english() { "RU" } else { "EN" };
+        add(Act::Language, other, rect(RIGHT - 40, 340, RIGHT, 368), false, free);
         v
     }
 
     fn redraw(&self) {
         unsafe { InvalidateRect(self.hwnd, null(), 0) };
+    }
+
+    fn set_placeholder(&self) {
+        let text = wide(&tr!("Ссылка на видео или музыку", "Link to a video or music"));
+        unsafe { SendMessageW(self.edit, EM_SETCUEBANNER, 1, text.as_ptr() as isize) };
     }
 
     fn make_fonts(&mut self) {
@@ -253,12 +278,12 @@ impl App {
         self.frame(dc, self.scaled(rect(PAD, 24, FIELD, 68)), if editing { WHITE } else { LINE }, 1);
 
         let label = |s: &str, y: i32| self.text(dc, s, self.scaled(rect(PAD, y, LABELS, y + 32)), self.font, MUTED, LEFT);
-        label("Формат", 136);
-        label(if self.audio { "Битрейт" } else { "Качество" }, 180);
-        label("Папка", 224);
+        label(&tr!("Формат", "Format"), 136);
+        label(&if self.audio { tr!("Битрейт", "Bitrate") } else { tr!("Качество", "Quality") }, 180);
+        label(&tr!("Папка", "Folder"), 224);
         if self.audio && self.audio_fmt != 0 {
-            let s = if AUDIO[self.audio_fmt] == "wav" { "Без сжатия" } else { "Максимальный из доступных" };
-            self.text(dc, s, self.scaled(rect(LABELS, 180, RIGHT, 212)), self.font, WHITE, LEFT);
+            let s = if AUDIO[self.audio_fmt] == "wav" { tr!("Без сжатия", "Uncompressed") } else { tr!("Максимальный из доступных", "Best available") };
+            self.text(dc, &s, self.scaled(rect(LABELS, 180, RIGHT, 212)), self.font, WHITE, LEFT);
         }
         let name = self.folder.file_name().map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.folder.to_string_lossy().into_owned());
@@ -304,7 +329,7 @@ impl App {
                 unsafe { RestoreDC(dc, -1) };
             }
         }
-        let r = self.scaled(rect(PAD, 336, RIGHT, 378));
+        let r = self.scaled(rect(PAD, 336, RIGHT - 52, 378));
         self.text(dc, &self.status, r, self.small, MUTED, DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL);
     }
 
@@ -319,6 +344,15 @@ impl App {
                 SetWindowTextW(self.edit, wide("").as_ptr());
                 SetFocus(self.edit);
             },
+            Act::Language => {
+                lang::set_english(!lang::english());
+                self.own_language = true;
+                self.set_placeholder();
+                self.status = match self.lookup.as_ref().and_then(|l| l.found.as_ref()) {
+                    Some(info) => describe(info),
+                    None => hint(),
+                };
+            }
             Act::Audio(x) => self.audio = x,
             Act::Height(h) => self.height = h,
             Act::Format(i) if self.audio => self.audio_fmt = i,
@@ -340,10 +374,10 @@ impl App {
             }
             Act::Go => self.start(),
             Act::Cancel => {
-                self.status = "Отменяю".into();
+                self.status = tr!("Отменяю", "Cancelling").into();
                 match &self.download {
                     Some(t) => t.cancel(),
-                    None => self.finish(Err("Отменено".into())),
+                    None => self.finish(Err(tr!("Отменено", "Cancelled").into())),
                 }
             }
         }
@@ -364,7 +398,7 @@ impl App {
         }
         let web = url.starts_with("https://") || url.starts_with("http://");
         if !web || url.contains(char::is_whitespace) || !url.contains('.') {
-            return Err("Это не похоже на ссылку".into());
+            return Err(tr!("Это не похоже на ссылку", "This does not look like a link").into());
         }
         Ok(Some(url))
     }
@@ -378,7 +412,7 @@ impl App {
         self.drop_lookup();
         let task = Arc::new(Task::new());
         self.progress = 0.0;
-        self.status = "Ищу ролик".into();
+        self.status = tr!("Ищу ролик", "Looking up the link").into();
         let (data, link) = (self.data.clone(), url.clone());
         work(self.hwnd, task.clone(), move |t, ev| Msg::Found(engine::lookup(t, &link, &data, ev)));
         self.lookup = Some(Lookup { url, task, started: Instant::now(), found: None });
@@ -399,7 +433,7 @@ impl App {
             Ok(Some(u)) => self.find(u),
             other => {
                 self.drop_lookup();
-                self.status = other.err().unwrap_or(HINT.into());
+                self.status = other.err().unwrap_or_else(hint);
             }
         }
         self.redraw();
@@ -411,7 +445,7 @@ impl App {
         }
         let url = match self.url() {
             Ok(Some(u)) => u,
-            Ok(None) => return self.status = "Сначала вставь ссылку".into(),
+            Ok(None) => return self.status = tr!("Сначала вставь ссылку", "Paste a link first").into(),
             Err(e) => return self.status = e,
         };
         self.busy = true;
@@ -434,7 +468,7 @@ impl App {
         };
         let (info, data, task) = (info.clone(), self.data.clone(), Arc::new(Task::new()));
         self.progress = 0.0;
-        self.status = "Начинаю загрузку".into();
+        self.status = tr!("Начинаю загрузку", "Starting the download").into();
         self.download = Some(task.clone());
         work(self.hwnd, task, move |t, ev| Msg::Done(engine::download(t, &req, &info, &data, ev)));
     }
@@ -448,7 +482,7 @@ impl App {
             Ok(f) => {
                 let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.last = Some(f);
-                format!("Готово: {name}")
+                tr!("Готово: {name}", "Done: {name}")
             }
             Err(e) => e,
         };
@@ -474,10 +508,7 @@ impl App {
                 Msg::Status(s) => self.status = s,
                 Msg::Progress(p) => self.progress = p,
                 Msg::Found(Ok(info)) => {
-                    self.status = match info.length.as_str() {
-                        "" => format!("Нашёл: {}", info.title),
-                        l => format!("Нашёл: {} ({l})", info.title),
-                    };
+                    self.status = describe(&info);
                     if let Some(l) = &mut self.lookup {
                         l.found = Some(Arc::new(info));
                     }
@@ -530,10 +561,13 @@ impl App {
     }
 
     fn save(&self) {
-        let s = format!(
+        let mut s = format!(
             "audio={}\nheight={}\nvideo={}\nsound={}\nbitrate={}\nfolder={}\n",
             self.audio as u8, self.height, VIDEO[self.video_fmt], AUDIO[self.audio_fmt], self.bitrate, self.folder.display()
         );
+        if self.own_language {
+            s += if lang::english() { "lang=en\n" } else { "lang=ru\n" };
+        }
         let _ = fs::write(self.data.join("settings.txt"), s);
     }
 
@@ -543,6 +577,10 @@ impl App {
             let n = v.parse::<u32>().unwrap_or(0);
             match k {
                 "audio" => self.audio = n == 1,
+                "lang" => {
+                    self.own_language = true;
+                    lang::set_english(v == "en");
+                }
                 "height" if HEIGHTS.iter().any(|h| h.0 == n) => self.height = n,
                 "bitrate" if BITRATES.iter().any(|b| b.0 == n) => self.bitrate = n,
                 "video" => self.video_fmt = VIDEO.iter().position(|f| *f == v).unwrap_or(0),
@@ -603,7 +641,7 @@ fn pick_folder(owner: HWND) -> Option<PathBuf> {
         }
         // SetOptions: FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM
         method::<unsafe extern "system" fn(Obj, u32) -> i32>(dlg, 9)(dlg, 0x60);
-        let title = wide("Куда сохранять файлы");
+        let title = wide(&tr!("Куда сохранять файлы", "Where to save files"));
         method::<unsafe extern "system" fn(Obj, *const u16) -> i32>(dlg, 17)(dlg, title.as_ptr());
         let mut path = None;
         if method::<unsafe extern "system" fn(Obj, HWND) -> i32>(dlg, 3)(dlg, owner) >= 0 {
@@ -731,6 +769,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn main() {
+    lang::use_system();
     let data = engine::data_dir();
     unsafe {
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
@@ -756,19 +795,20 @@ fn main() {
         DwmSetWindowAttribute(hwnd, 20, &dark as *const _ as _, 4); // тёмный заголовок
         DwmSetWindowAttribute(hwnd, 35, &caption as *const _ as _, 4); // чёрный, Windows 11
         let edit = CreateWindowExW(0, wide("EDIT").as_ptr(), null(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, 0, 0, 10, 10, hwnd, 0, inst, null());
-        SendMessageW(edit, EM_SETCUEBANNER, 1, wide("Ссылка на видео или музыку").as_ptr() as isize);
         SendMessageW(edit, EM_SETLIMITTEXT, 4000, 0);
 
         let app = Box::leak(Box::new(App {
             hwnd, edit, dpi: GetDpiForWindow(hwnd) as i32, font: 0, small: 0, bold: 0,
             black: CreateSolidBrush(BLACK),
             audio: false, height: 1080, video_fmt: 0, audio_fmt: 0, bitrate: 192,
-            folder: downloads(), data: data.clone(), busy: false,
+            folder: downloads(), data: data.clone(), own_language: false, busy: false,
             lookup: None, download: None, progress: 0.0,
-            status: HINT.into(),
+            status: hint(),
             last: None, hover: None, focus: None,
         }));
         app.load();
+        app.status = hint();
+        app.set_placeholder();
         app.make_fonts();
         let app = app as *mut App;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
@@ -778,7 +818,7 @@ fn main() {
             if let Ok(exe) = std::env::current_exe() {
                 engine::clean_update(&exe);
                 if let Ok(Some(v)) = engine::self_update(engine::RELEASES, env!("CARGO_PKG_VERSION"), &exe) {
-                    SetWindowTextW(hwnd, wide(&format!("Skachok: перезапусти для версии {v}")).as_ptr());
+                    SetWindowTextW(hwnd, wide(&tr!("Skachok: перезапусти для версии {v}", "Skachok: restart to get version {v}")).as_ptr());
                 }
             }
             // не отбираем сеть и диск у первого поиска

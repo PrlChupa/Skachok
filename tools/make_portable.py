@@ -7,7 +7,20 @@ import hashlib, pathlib, re, zipfile
 
 root = pathlib.Path(__file__).parent.parent
 dist, engine, pack = root / "dist", root / "dist/SkachokData/engine", root / "target/pack"
-readme = """Skachok, полная портативная версия
+readme = """Skachok, full portable version
+
+1. Extract the whole archive to any folder or a USB stick.
+2. Run Skachok.exe, paste a link and press Download.
+
+Keep the SkachokData folder next to Skachok.exe: it holds everything the app needs.
+If Windows shows a warning, click "More info", then "Run anyway". The app is not signed.
+
+You need 64-bit Windows 10 (1803) or later.
+https://github.com/PrlChupa/Skachok
+
+----------------------------------------
+
+Skachok, полная портативная версия
 
 1. Распакуй архив целиком в любую папку или на флешку.
 2. Запусти Skachok.exe, вставь ссылку и нажми "Скачать".
@@ -19,7 +32,8 @@ readme = """Skachok, полная портативная версия
 Нужна 64-битная Windows 10 (1803) или новее.
 Страница программы: https://github.com/PrlChupa/Skachok
 """
-parts = """В архив входят отдельные программы других авторов:
+parts = """This archive includes separate programs by other authors.
+В архив входят отдельные программы других авторов:
 
 yt-dlp    https://github.com/yt-dlp/yt-dlp (Unlicense; сборка exe содержит компоненты под GPLv3+)
 ffmpeg    6.1.1, GPLv3. Сборка: https://github.com/eugeneware/ffmpeg-static/releases/tag/b6.1.1

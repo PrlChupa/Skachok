@@ -1,60 +1,63 @@
 # Skachok
 
-Маленькая портативная программа для Windows: вставил ссылку, нажал «Скачать», получил видео или музыку.
+English | [Русский](README.ru.md)
 
-![Окно программы](assets/screenshot.png)
+A tiny portable Windows app: paste a link, press Download, get the video or the music.
 
-- **Видео:** MP4, MKV, WEBM, от 480p до 4K. По умолчанию Full HD.
-- **Музыка:** MP3 (128, 192, 320 кбит/с), M4A, OPUS, WAV.
-- **Сайты:** YouTube и другие, которые поддерживает [yt-dlp](https://github.com/yt-dlp/yt-dlp).
-- **Без установки:** один exe размером около 0,5 МБ.
+![App window](assets/screenshot.png)
 
-## Как пользоваться
+- **Video:** MP4, MKV, WEBM, from 480p to 4K. Full HD by default.
+- **Music:** MP3 (128, 192, 320 kbps), M4A, OPUS, WAV.
+- **Sites:** YouTube and others supported by [yt-dlp](https://github.com/yt-dlp/yt-dlp).
+- **No installation:** a single exe of about 0.5 MB.
+- **Languages:** English and Russian. The app follows the Windows language, and the button in the corner switches it.
 
-На странице [Releases](../../releases/latest) два варианта:
+## How to use
 
-| Файл | Размер | Кому подойдёт |
+The [Releases](../../releases/latest) page has two options:
+
+| File | Size | Best for |
 |---|---|---|
-| `Skachok-Full-Portable.zip` | 51 МБ | Полная портативная версия: всё уже внутри. Для флешки или если первая загрузка с GitHub не проходит |
-| `Skachok.exe` | 0,5 МБ | Один файл. При первом скачивании сам загрузит около 52 МБ компонентов |
+| `Skachok-Full-Portable.zip` | 52 MB | The full portable version with everything inside. For a USB stick, or if the first download from GitHub fails |
+| `Skachok.exe` | 0.5 MB | A single file. It downloads about 52 MB of components the first time you use it |
 
-**Архив:** распакуй целиком и запусти `Skachok.exe`. Папка `SkachokData` должна лежать рядом с ним.
+**The zip:** extract all of it and run `Skachok.exe`. Keep the `SkachokData` folder next to it.
 
-**Один exe:** положи его в отдельную папку, потому что рядом появится `SkachokData`.
+**The exe:** put it in its own folder, because `SkachokData` will appear next to it.
 
-Дальше вставь ссылку и нажми «Скачать». После распаковки программа занимает около 120 МБ.
+Then paste a link and press Download. Unpacked, the app takes about 120 MB.
 
-Нужна 64-битная Windows 10 (1803) или новее. Программа не подписана, поэтому при первом запуске Windows может показать предупреждение SmartScreen: нажми «Подробнее», затем «Выполнить в любом случае».
+You need 64-bit Windows 10 (1803) or later. The app is not signed, so Windows may show a SmartScreen warning on the first run: click "More info", then "Run anyway".
 
-## Что важно знать
+## Good to know
 
-- Если у ролика нет выбранного качества, скачается ближайшее доступное.
-- 2K и 4K на YouTube есть только в кодеках VP9 и AV1. Если стандартный плеер Windows их не открывает, подойдёт VLC или mpv.
-- Если сайт не отдаёт WEBM, файл сохранится в другом формате.
-- Программа обновляется сама: при запуске проверяет релизы на GitHub, новая версия начинает работать после перезапуска.
-- yt-dlp обновляется сам раз в сутки.
-- Ролик ищется сразу после вставки ссылки, ещё до нажатия «Скачать».
-- YouTube качается в 8 соединений. Дальше скорость ограничивает твой интернет, чаще всего Wi-Fi.
-- Скачивай только то, на что у тебя есть право.
+- If a video has no version in the chosen quality, you get the closest one available.
+- YouTube offers 2K and 4K only in the VP9 and AV1 codecs. If the default Windows player cannot open them, use VLC or mpv.
+- If a site has no WEBM version, the file is saved in another format.
+- The app updates itself. It checks GitHub releases when it starts, and the new version runs after a restart.
+- yt-dlp updates itself once a day.
+- The app looks up the link as soon as you paste it, before you press Download.
+- YouTube downloads use 8 connections. Beyond that, your internet connection is the limit, most often Wi-Fi.
+- Download only what you have the right to.
 
-## Сборка
+## Building
 
 ```
 cargo build --release
 ```
 
-Готовый файл: `target/release/Skachok.exe`. Проверка настоящими загрузками:
+The result is `target/release/Skachok.exe`. To test with real downloads:
 
 ```
-set TEST_URL=<короткий ролик>
-set TEST_HD=<ролик в 4K>
+set TEST_URL=<a short video>
+set TEST_HD=<a 4K video>
 cargo test --release -- --ignored --nocapture
 ```
 
-Новый релиз: подними версию в `Cargo.toml`, собери exe, скопируй его в `dist`, запусти `tools/make_portable.py` и приложи к релизу `vX.Y.Z` три файла: `Skachok.exe`, `Skachok-Full-Portable.zip` и `latest.txt`. По `latest.txt` установленные программы узнают об обновлении.
+To publish a release, raise the version in `Cargo.toml`, build the exe, copy it to `dist`, run `tools/make_portable.py`, and attach three files to the `vX.Y.Z` release: `Skachok.exe`, `Skachok-Full-Portable.zip` and `latest.txt`. Installed copies learn about updates from `latest.txt`.
 
-Иконку рисует `tools/make_icon.py`, портативный архив собирает `tools/make_portable.py`.
+`tools/make_icon.py` draws the icon.
 
-## Чужие компоненты
+## Third-party components
 
-Программа загружает с GitHub и запускает отдельно: [yt-dlp](https://github.com/yt-dlp/yt-dlp), [ffmpeg](https://github.com/eugeneware/ffmpeg-static) (GPL) и [QuickJS-ng](https://github.com/quickjs-ng/quickjs) (MIT). Контрольные суммы проверяются при загрузке.
+The app downloads these from GitHub and runs them as separate programs: [yt-dlp](https://github.com/yt-dlp/yt-dlp), [ffmpeg](https://github.com/eugeneware/ffmpeg-static) (GPL) and [QuickJS-ng](https://github.com/quickjs-ng/quickjs) (MIT). Checksums are verified after each download.
