@@ -30,11 +30,13 @@ out = dist / "Skachok-Full-Portable.zip"
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     text = lambda n, s: z.writestr("Skachok/" + n, ("\ufeff" + s).replace("\n", "\r\n"), zipfile.ZIP_DEFLATED)
     z.write(dist / "Skachok.exe", "Skachok/Skachok.exe")
-    for f in ("yt-dlp.exe", "ffmpeg.exe", "qjs.exe"):
-        z.write(engine / f, "Skachok/SkachokData/engine/" + f)
+    files = [engine / f for f in ("ffmpeg.exe", "qjs.exe", "yt-dlp.sha256")]
+    files += sorted(f for f in (engine / "yt-dlp").rglob("*") if f.is_file())
+    for f in files:
+        z.write(f, "Skachok/SkachokData/engine/" + f.relative_to(engine).as_posix())
     text("README.txt", readme)
     text("licenses/README.txt", parts)
     for f in ("GPL-3.0.txt", "QuickJS-ng.txt", "yt-dlp.txt"):
         z.write(pack / f, "Skachok/licenses/" + f)
-    print(*z.namelist(), sep="\n")
+    print(len(z.namelist()), "файлов")
 print(out.stat().st_size // 1048576, "МБ")

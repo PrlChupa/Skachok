@@ -2,7 +2,7 @@
 //! Окно программы: чистый Win32 и GDI, без фреймворков, чтобы exe был маленьким.
 mod engine;
 
-use engine::{Event, Request};
+use engine::{Event, Info, Request, Task};
 use std::{
     ffi::c_void,
     fs,
@@ -10,8 +10,11 @@ use std::{
     path::PathBuf,
     process::Command,
     ptr::{null, null_mut},
-    sync::Mutex,
-    time::Duration,
+    sync::{
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -31,7 +34,10 @@ const H: i32 = 392;
 const PAD: i32 = 24;
 const RIGHT: i32 = W - PAD;
 const LABELS: i32 = 104; // где начинаются переключатели
+const FIELD: i32 = RIGHT - 184; // правый край поля ссылки
 const WM_WORKER: u32 = WM_APP + 1;
+const TIMER_LINK: usize = 1;
+const HINT: &str = "Вставь ссылку и нажми «Скачать»";
 
 const BLACK: u32 = 0x000000;
 const WHITE: u32 = 0xFFFFFF;
@@ -45,17 +51,46 @@ const AUDIO: [&str; 4] = ["mp3", "m4a", "opus", "wav"];
 const HEIGHTS: [(u32, &str); 5] = [(480, "480p"), (720, "720p"), (1080, "1080p"), (1440, "2K"), (2160, "4K")];
 const BITRATES: [(u32, &str); 3] = [(128, "128"), (192, "192"), (320, "320")];
 
-/// То, что рабочий поток сообщает окну.
-struct Shared {
-    status: String,
-    progress: f32,
-    result: Option<Result<PathBuf, String>>,
+/// Сообщения рабочих потоков окну; номер работы отсекает устаревшие.
+enum Msg {
+    Status(String),
+    Progress(f32),
+    Found(Result<Info, String>),
+    Done(Result<PathBuf, String>),
 }
-static SHARED: Mutex<Shared> = Mutex::new(Shared { status: String::new(), progress: 0.0, result: None });
+static INBOX: Mutex<Vec<(u64, Msg)>> = Mutex::new(vec![]);
+/// Сколько рабочих потоков ещё не закончили и не убрали за собой.
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+fn work(hwnd: HWND, task: Arc<Task>, job: impl FnOnce(&Task, &dyn Fn(Event)) -> Msg + Send + 'static) {
+    ACTIVE.fetch_add(1, SeqCst);
+    std::thread::spawn(move || {
+        let send = |m| {
+            INBOX.lock().unwrap().push((task.id, m));
+            unsafe { PostMessageW(hwnd, WM_WORKER, 0, 0) };
+        };
+        let last = job(&task, &|e| send(match e {
+            Event::Status(s) => Msg::Status(s),
+            Event::Progress(p) => Msg::Progress(p),
+        }));
+        send(last);
+        ACTIVE.fetch_sub(1, SeqCst);
+    });
+}
+
+/// Поиск по вставленной ссылке.
+struct Lookup {
+    url: String,
+    task: Arc<Task>,
+    started: Instant,
+    /// None, пока ищем
+    found: Option<Arc<Info>>,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Act {
     Paste,
+    Clear,
     Audio(bool),
     Height(u32),
     Format(usize),
@@ -89,7 +124,11 @@ struct App {
     bitrate: u32,
     folder: PathBuf,
     data: PathBuf,
+    /// нажато «Скачать», работа ещё идёт
     busy: bool,
+    lookup: Option<Lookup>,
+    download: Option<Arc<Task>>,
+    progress: f32,
     status: String,
     last: Option<PathBuf>,
     hover: Option<Act>,
@@ -120,7 +159,9 @@ impl App {
         let mut add = |act, label: &str, rc, selected, enabled| {
             v.push(Item { act, label: label.to_string(), rc: self.scaled(rc), selected, enabled })
         };
-        add(Act::Paste, "Вставить", rect(RIGHT - 96, 24, RIGHT, 68), false, free);
+        add(Act::Paste, "Вставить", rect(FIELD, 24, FIELD + 92, 68), false, free);
+        let filled = unsafe { GetWindowTextLengthW(self.edit) } > 0;
+        add(Act::Clear, "Очистить", rect(FIELD + 92, 24, RIGHT, 68), false, free && filled);
         let mid = W / 2;
         add(Act::Audio(false), "Видео", rect(PAD, 84, mid, 120), !self.audio, free);
         add(Act::Audio(true), "Музыка", rect(mid, 84, RIGHT, 120), self.audio, free);
@@ -170,7 +211,7 @@ impl App {
             }
         }
         (self.font, self.small, self.bold) = fonts;
-        let r = self.scaled(rect(PAD + 12, 36, RIGHT - 96 - 12, 57));
+        let r = self.scaled(rect(PAD + 12, 36, FIELD - 12, 57));
         unsafe {
             SendMessageW(self.edit, WM_SETFONT, self.font as usize, 1);
             MoveWindow(self.edit, r.left, r.top, r.right - r.left, r.bottom - r.top, 1);
@@ -209,7 +250,7 @@ impl App {
         unsafe { SetBkMode(dc, TRANSPARENT as i32) };
         self.fill(dc, self.scaled(rect(0, 0, W, H)), BLACK);
         let editing = unsafe { GetFocus() } == self.edit;
-        self.frame(dc, self.scaled(rect(PAD, 24, RIGHT - 96, 68)), if editing { WHITE } else { LINE }, 1);
+        self.frame(dc, self.scaled(rect(PAD, 24, FIELD, 68)), if editing { WHITE } else { LINE }, 1);
 
         let label = |s: &str, y: i32| self.text(dc, s, self.scaled(rect(PAD, y, LABELS, y + 32)), self.font, MUTED, LEFT);
         label("Формат", 136);
@@ -245,7 +286,7 @@ impl App {
         }
 
         if self.busy {
-            let part = SHARED.lock().unwrap().progress;
+            let part = self.progress;
             let bar = self.scaled(rect(PAD, 276, RIGHT - 104, 324));
             let edge = bar.left + ((bar.right - bar.left) as f32 * part) as i32;
             let percent = format!("{}%", (part * 100.0) as i32);
@@ -274,6 +315,10 @@ impl App {
                     unsafe { SetWindowTextW(self.edit, wide(t.trim()).as_ptr()) };
                 }
             }
+            Act::Clear => unsafe {
+                SetWindowTextW(self.edit, wide("").as_ptr());
+                SetFocus(self.edit);
+            },
             Act::Audio(x) => self.audio = x,
             Act::Height(h) => self.height = h,
             Act::Format(i) if self.audio => self.audio_fmt = i,
@@ -296,10 +341,67 @@ impl App {
             Act::Go => self.start(),
             Act::Cancel => {
                 self.status = "Отменяю".into();
-                engine::cancel();
+                match &self.download {
+                    Some(t) => t.cancel(),
+                    None => self.finish(Err("Отменено".into())),
+                }
             }
         }
         self.save();
+        self.redraw();
+    }
+
+    /// Ссылка из поля. Ok(None) — поле пустое.
+    fn url(&self) -> Result<Option<String>, String> {
+        let mut buf = [0u16; 4096];
+        let n = unsafe { GetWindowTextW(self.edit, buf.as_mut_ptr(), buf.len() as i32) };
+        let mut url = String::from_utf16_lossy(&buf[..n as usize]).trim().to_string();
+        if url.is_empty() {
+            return Ok(None);
+        }
+        if !url.contains("://") {
+            url.insert_str(0, "https://");
+        }
+        let web = url.starts_with("https://") || url.starts_with("http://");
+        if !web || url.contains(char::is_whitespace) || !url.contains('.') {
+            return Err("Это не похоже на ссылку".into());
+        }
+        Ok(Some(url))
+    }
+
+    /// Начинает искать ролик, не дожидаясь кнопки «Скачать».
+    fn find(&mut self, url: String) {
+        // адреса файлов со временем протухают, поэтому старый результат не годится
+        if self.lookup.as_ref().is_some_and(|l| l.url == url && l.started.elapsed() < Duration::from_secs(3600)) {
+            return;
+        }
+        self.drop_lookup();
+        let task = Arc::new(Task::new());
+        self.progress = 0.0;
+        self.status = "Ищу ролик".into();
+        let (data, link) = (self.data.clone(), url.clone());
+        work(self.hwnd, task.clone(), move |t, ev| Msg::Found(engine::lookup(t, &link, &data, ev)));
+        self.lookup = Some(Lookup { url, task, started: Instant::now(), found: None });
+    }
+
+    fn drop_lookup(&mut self) {
+        if let Some(l) = self.lookup.take() {
+            l.task.cancel();
+        }
+    }
+
+    /// Текст в поле изменился и пользователь перестал печатать.
+    fn link_changed(&mut self) {
+        if self.busy {
+            return;
+        }
+        match self.url() {
+            Ok(Some(u)) => self.find(u),
+            other => {
+                self.drop_lookup();
+                self.status = other.err().unwrap_or(HINT.into());
+            }
+        }
         self.redraw();
     }
 
@@ -307,75 +409,90 @@ impl App {
         if self.busy {
             return;
         }
-        let mut buf = [0u16; 4096];
-        let n = unsafe { GetWindowTextW(self.edit, buf.as_mut_ptr(), buf.len() as i32) };
-        let mut url = String::from_utf16_lossy(&buf[..n as usize]).trim().to_string();
-        if url.is_empty() {
-            self.status = "Сначала вставь ссылку".into();
-            return;
-        }
-        if !url.contains("://") {
-            url.insert_str(0, "https://");
-        }
-        if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) || !url.contains('.') {
-            self.status = "Это не похоже на ссылку".into();
-            return;
-        }
+        let url = match self.url() {
+            Ok(Some(u)) => u,
+            Ok(None) => return self.status = "Сначала вставь ссылку".into(),
+            Err(e) => return self.status = e,
+        };
+        self.busy = true;
+        self.focus = None;
+        unsafe { SendMessageW(self.edit, EM_SETREADONLY, 1, 0) };
+        self.find(url);
+        self.begin();
+    }
+
+    /// Запускает загрузку, если ролик уже найден; иначе её запустит on_worker.
+    fn begin(&mut self) {
+        let Some(Lookup { url, found: Some(info), .. }) = &self.lookup else { return };
         let req = Request {
-            url,
+            url: url.clone(),
             audio: self.audio,
             height: self.height,
             format: if self.audio { AUDIO[self.audio_fmt] } else { VIDEO[self.video_fmt] },
             bitrate: self.bitrate,
             folder: self.folder.clone(),
         };
-        self.busy = true;
-        self.focus = None;
-        self.status = "Начинаю".into();
-        *SHARED.lock().unwrap() = Shared { status: self.status.clone(), progress: 0.0, result: None };
-        unsafe { SendMessageW(self.edit, EM_SETREADONLY, 1, 0) };
-        let (hwnd, data) = (self.hwnd, self.data.clone());
-        std::thread::spawn(move || {
-            let notify = || unsafe { PostMessageW(hwnd, WM_WORKER, 0, 0) };
-            let result = engine::download(&req, &data, &|e| {
-                {
-                    let mut s = SHARED.lock().unwrap();
-                    match e {
-                        Event::Status(t) => s.status = t,
-                        Event::Progress(p) => s.progress = p,
-                    }
-                }
-                notify();
-            });
-            SHARED.lock().unwrap().result = Some(result);
-            notify();
-        });
+        let (info, data, task) = (info.clone(), self.data.clone(), Arc::new(Task::new()));
+        self.progress = 0.0;
+        self.status = "Начинаю загрузку".into();
+        self.download = Some(task.clone());
+        work(self.hwnd, task, move |t, ev| Msg::Done(engine::download(t, &req, &info, &data, ev)));
+    }
+
+    fn finish(&mut self, r: Result<PathBuf, String>) {
+        if self.download.take().is_none() {
+            self.drop_lookup(); // искали, но не нашли или передумали
+        }
+        self.busy = false;
+        self.status = match r {
+            Ok(f) => {
+                let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.last = Some(f);
+                format!("Готово: {name}")
+            }
+            Err(e) => e,
+        };
+        unsafe {
+            SendMessageW(self.edit, EM_SETREADONLY, 0, 0);
+            if GetForegroundWindow() != self.hwnd {
+                FlashWindow(self.hwnd, 1);
+            }
+        }
     }
 
     fn on_worker(&mut self) {
-        let mut s = SHARED.lock().unwrap();
-        if !self.busy {
-            return;
-        }
-        self.status = s.status.clone();
-        if let Some(r) = s.result.take() {
-            self.busy = false;
-            self.status = match r {
-                Ok(f) => {
-                    let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.last = Some(f);
-                    format!("Готово: {name}")
-                }
-                Err(e) => e,
+        let inbox = std::mem::take(&mut *INBOX.lock().unwrap());
+        for (id, m) in inbox {
+            let current = match &self.download {
+                Some(t) => t.id == id,
+                None => self.lookup.as_ref().is_some_and(|l| l.task.id == id),
             };
-            unsafe {
-                SendMessageW(self.edit, EM_SETREADONLY, 0, 0);
-                if GetForegroundWindow() != self.hwnd {
-                    FlashWindow(self.hwnd, 1);
+            if !current {
+                continue;
+            }
+            match m {
+                Msg::Status(s) => self.status = s,
+                Msg::Progress(p) => self.progress = p,
+                Msg::Found(Ok(info)) => {
+                    self.status = match info.length.as_str() {
+                        "" => format!("Нашёл: {}", info.title),
+                        l => format!("Нашёл: {} ({l})", info.title),
+                    };
+                    if let Some(l) = &mut self.lookup {
+                        l.found = Some(Arc::new(info));
+                    }
+                    if self.busy {
+                        self.begin();
+                    }
                 }
+                Msg::Found(Err(e)) if self.busy => self.finish(Err(e)),
+                Msg::Found(Err(e)) => {
+                    self.drop_lookup();
+                    self.status = e;
+                }
+                Msg::Done(r) => self.finish(r),
             }
         }
-        drop(s);
         self.redraw();
     }
 
@@ -535,6 +652,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_COMMAND => {
             let code = (wp >> 16) as u32;
+            if code == EN_CHANGE {
+                SetTimer(hwnd, TIMER_LINK, 250, None);
+                (*app).redraw();
+            }
             if code == EN_SETFOCUS || code == EN_KILLFOCUS {
                 if code == EN_SETFOCUS {
                     (*app).focus = None;
@@ -565,6 +686,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
+        WM_TIMER => {
+            KillTimer(hwnd, TIMER_LINK);
+            (*app).link_changed();
+            0
+        }
         WM_WORKER => {
             (*app).on_worker();
             0
@@ -584,15 +710,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_DESTROY => {
-            engine::cancel();
-            // даём рабочему потоку удалить временные файлы
-            if (*app).busy {
-                for _ in 0..40 {
-                    if SHARED.lock().unwrap().result.is_some() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
+            (*app).drop_lookup();
+            if let Some(t) = &(*app).download {
+                t.cancel();
+            }
+            // даём рабочим потокам удалить временные файлы
+            for _ in 0..50 {
+                if ACTIVE.load(SeqCst) == 0 {
+                    break;
                 }
+                std::thread::sleep(Duration::from_millis(100));
             }
             PostQuitMessage(0);
             0
@@ -602,7 +729,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn main() {
-    engine::init();
     let data = engine::data_dir();
     unsafe {
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
@@ -636,7 +762,8 @@ fn main() {
             black: CreateSolidBrush(BLACK),
             audio: false, height: 1080, video_fmt: 0, audio_fmt: 0, bitrate: 192,
             folder: downloads(), data: data.clone(), busy: false,
-            status: "Вставь ссылку и нажми «Скачать»".into(),
+            lookup: None, download: None, progress: 0.0,
+            status: HINT.into(),
             last: None, hover: None, focus: None,
         }));
         app.load();
@@ -645,7 +772,11 @@ fn main() {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
         ShowWindow(hwnd, SW_SHOW);
         SetFocus(edit);
-        std::thread::spawn(move || engine::update(&data));
+        std::thread::spawn(move || {
+            // не отбираем сеть и диск у первого поиска
+            std::thread::sleep(Duration::from_secs(15));
+            engine::update(&data)
+        });
 
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, 0, 0, 0) > 0 {
@@ -660,5 +791,4 @@ fn main() {
             DispatchMessageW(&m);
         }
     }
-    engine::shutdown();
 }

@@ -4,9 +4,9 @@ use std::{
     io::{BufRead, BufReader, Read},
     os::windows::{io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst}, Mutex},
-    time::{Duration, SystemTime},
+    process::{Child, Command, Stdio},
+    sync::{atomic::{AtomicBool, AtomicU64, Ordering::SeqCst}, Mutex, RwLock},
+    time::{Duration, Instant, SystemTime},
 };
 use windows_sys::Win32::{
     Foundation::CloseHandle,
@@ -35,6 +35,14 @@ pub struct Request {
     pub folder: PathBuf,
 }
 
+/// Что нашлось по ссылке. `json` передаётся загрузчику, чтобы не искать ролик второй раз.
+pub struct Info {
+    pub title: String,
+    pub length: String,
+    /// Для плейлиста json не сохраняется: ролики ищутся по ходу загрузки.
+    pub json: Option<Vec<u8>>,
+}
+
 pub enum Event {
     Status(String),
     /// 0.0..=1.0
@@ -56,39 +64,75 @@ pub fn data_dir() -> PathBuf {
     d
 }
 
-static CANCEL: AtomicBool = AtomicBool::new(false);
-static JOB: AtomicIsize = AtomicIsize::new(0);
-/// Движок нельзя обновлять и использовать одновременно.
-static ENGINE: Mutex<()> = Mutex::new(());
+/// Движком пользуются на чтение, подменяют при обновлении на запись.
+static ENGINE: RwLock<()> = RwLock::new(());
+/// Первая установка идёт в один поток.
+static INSTALL: Mutex<()> = Mutex::new(());
 
-/// Job Object: вместе с ним завершаются yt-dlp и все его дочерние процессы,
-/// даже если само приложение упало.
-pub fn init() {
-    unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info as *const _ as _, std::mem::size_of_val(&info) as u32);
-        JOB.store(job, SeqCst);
+/// Одна фоновая работа. Все её процессы лежат в Job Object: отмена завершает
+/// их разом, а если приложение упадёт, Windows закроет их сама.
+pub struct Task {
+    pub id: u64,
+    job: isize,
+    cancelled: AtomicBool,
+}
+
+impl Task {
+    pub fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let job = unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info as *const _ as _, std::mem::size_of_val(&info) as u32);
+            job
+        };
+        Task { id: NEXT.fetch_add(1, SeqCst), job, cancelled: AtomicBool::new(false) }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, SeqCst);
+        unsafe { TerminateJobObject(self.job, 1) };
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.cancelled.load(SeqCst) { Err("Отменено".into()) } else { Ok(()) }
+    }
+
+    fn spawn(&self, cmd: &mut Command) -> Result<Child, String> {
+        self.check()?;
+        let child = cmd.stdin(Stdio::null()).creation_flags(NO_WINDOW).spawn().map_err(|e| format!("Не запускается загрузчик: {e}"))?;
+        unsafe { AssignProcessToJobObject(self.job, child.as_raw_handle() as isize) };
+        if self.check().is_err() {
+            unsafe { TerminateJobObject(self.job, 1) };
+        }
+        Ok(child)
+    }
+
+    /// Временная папка этой работы.
+    fn temp(&self) -> PathBuf {
+        env::temp_dir().join(format!("skachok-{}-{}", std::process::id(), self.id))
     }
 }
 
-pub fn cancel() {
-    CANCEL.store(true, SeqCst);
-    unsafe { TerminateJobObject(JOB.load(SeqCst), 1) };
-}
-
-fn cancelled() -> bool {
-    CANCEL.load(SeqCst)
-}
-
-fn spawn(cmd: &mut Command) -> Result<std::process::Child, String> {
-    let child = cmd.stdin(Stdio::null()).creation_flags(NO_WINDOW).spawn().map_err(|e| format!("Не запускается загрузчик: {e}"))?;
-    unsafe { AssignProcessToJobObject(JOB.load(SeqCst), child.as_raw_handle() as isize) };
-    if cancelled() {
-        unsafe { TerminateJobObject(JOB.load(SeqCst), 1) };
+impl Drop for Task {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.job) };
     }
-    Ok(child)
+}
+
+fn system(exe: &str) -> PathBuf {
+    PathBuf::from(env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32").join(exe)
+}
+
+fn remove_dir(d: &Path) {
+    // завершённый процесс отпускает файлы не мгновенно
+    for _ in 0..15 {
+        if !d.exists() || fs::remove_dir_all(d).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
 }
 
 fn sha256(data: &[u8]) -> String {
@@ -98,11 +142,10 @@ fn sha256(data: &[u8]) -> String {
 }
 
 /// Скачивает файл системным curl (есть в Windows 10 1803 и новее).
-fn fetch(url: &str, to: &Path, size_mb: f32, name: &str, ev: &dyn Fn(Event)) -> Result<Vec<u8>, String> {
+fn fetch(task: &Task, url: &str, to: &Path, size_mb: f32, name: &str, ev: &dyn Fn(Event)) -> Result<Vec<u8>, String> {
     let _ = fs::remove_file(to);
-    let curl = PathBuf::from(env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32\\curl.exe");
-    let mut child = spawn(
-        Command::new(curl)
+    let mut child = task.spawn(
+        Command::new(system("curl.exe"))
             .args(["-q", "-fsSL", "--retry", "3", "--connect-timeout", "20", "--proto", "=https", "--proto-redir", "=https", "-o"])
             .arg(to).arg(url).stdout(Stdio::null()).stderr(Stdio::null()),
     )?;
@@ -115,9 +158,9 @@ fn fetch(url: &str, to: &Path, size_mb: f32, name: &str, ev: &dyn Fn(Event)) -> 
         ev(Event::Progress((mb / size_mb).min(1.0)));
         std::thread::sleep(Duration::from_millis(150));
     };
-    if cancelled() {
+    if let Err(e) = task.check() {
         let _ = fs::remove_file(to);
-        return Err("Отменено".into());
+        return Err(e);
     }
     if !status.success() {
         let _ = fs::remove_file(to);
@@ -126,18 +169,60 @@ fn fetch(url: &str, to: &Path, size_mb: f32, name: &str, ev: &dyn Fn(Event)) -> 
     fs::read(to).map_err(|e| e.to_string())
 }
 
-fn install(url: &str, hash: &str, dest: &Path, size_mb: f32, name: &str, ev: &dyn Fn(Event)) -> Result<(), String> {
-    let part = dest.with_extension("part");
-    let mut data = fetch(url, &part, size_mb, name, ev)?;
-    let ok = sha256(&data) == hash;
-    let _ = fs::remove_file(&part);
-    if !ok {
+/// Скачивает файл и сверяет контрольную сумму.
+fn fetch_checked(task: &Task, url: &str, hash: &str, part: &Path, size_mb: f32, name: &str, ev: &dyn Fn(Event)) -> Result<Vec<u8>, String> {
+    let data = fetch(task, url, part, size_mb, name, ev)?;
+    if sha256(&data) != hash {
+        let _ = fs::remove_file(part);
         return Err(format!("Файл {name} повреждён при загрузке. Попробуй ещё раз"));
     }
+    Ok(data)
+}
+
+fn install(task: &Task, url: &str, hash: &str, dest: &Path, size_mb: f32, name: &str, ev: &dyn Fn(Event)) -> Result<(), String> {
+    let part = dest.with_extension("part");
+    let mut data = fetch_checked(task, url, hash, &part, size_mb, name, ev)?;
     if url.ends_with(".gz") {
         data = gunzip(&data).ok_or("Не удалось распаковать ffmpeg")?;
     }
     fs::write(&part, data).and_then(|_| fs::rename(&part, dest)).map_err(|e| format!("Не могу сохранить {name}: {e}"))
+}
+
+/// Ставит свежий yt-dlp, если он отличается от установленного.
+/// Берётся распакованная сборка: одиночный yt-dlp.exe при каждом запуске
+/// секунду распаковывает себя во временную папку.
+fn install_ytdlp(task: &Task, dir: &Path, ev: &dyn Fn(Event)) -> Result<(), String> {
+    let sums = fetch(task, &format!("{YTDLP}SHA2-256SUMS"), &dir.join("sums.part"), 22.0, "yt-dlp", ev)?;
+    let _ = fs::remove_file(dir.join("sums.part"));
+    let sums = String::from_utf8_lossy(&sums).into_owned();
+    let hash = sums.lines().find_map(|l| l.strip_suffix("  yt-dlp_win.zip")).ok_or("Не нашёл контрольную сумму yt-dlp")?;
+    let (live, new, mark) = (dir.join("yt-dlp"), dir.join("yt-dlp.new"), dir.join("yt-dlp.sha256"));
+    if !live.join("yt-dlp.exe").exists() || fs::read_to_string(&mark).unwrap_or_default() != hash {
+        let zip = dir.join("yt-dlp.part");
+        fetch_checked(task, &format!("{YTDLP}yt-dlp_win.zip"), hash, &zip, 22.0, "yt-dlp", ev)?;
+        remove_dir(&new);
+        fs::create_dir_all(&new).map_err(|e| e.to_string())?;
+        // tar есть в Windows 10 1803 и новее; относительный путь — чтобы не зависеть от букв в имени папки
+        let ok = task.spawn(Command::new(system("tar.exe")).args(["-xf", "..\\yt-dlp.part"]).current_dir(&new).stdout(Stdio::null()).stderr(Stdio::null()))?
+            .wait().is_ok_and(|s| s.success());
+        let _ = fs::remove_file(&zip);
+        task.check()?;
+        if !ok || !new.join("yt-dlp.exe").exists() {
+            return Err("Не удалось распаковать yt-dlp".into());
+        }
+        // ждём, пока движком никто не пользуется, и не мешаем новым загрузкам
+        let _guard = loop {
+            if let Ok(g) = ENGINE.try_write() {
+                break g;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        };
+        remove_dir(&live);
+        fs::rename(&new, &live).and_then(|_| fs::write(&mark, hash)).map_err(|e| format!("Не могу сохранить yt-dlp: {e}"))?;
+        let _ = fs::remove_file(dir.join("yt-dlp.exe")); // осталось от версии 1.0
+    }
+    let _ = fs::write(dir.join("updated"), b"");
+    Ok(())
 }
 
 fn gunzip(d: &[u8]) -> Option<Vec<u8>> {
@@ -157,58 +242,131 @@ fn gunzip(d: &[u8]) -> Option<Vec<u8>> {
     miniz_oxide::inflate::decompress_to_vec(d.get(i..)?).ok()
 }
 
-fn ensure(dir: &Path, ev: &dyn Fn(Event)) -> Result<(), String> {
+fn ensure(task: &Task, dir: &Path, ev: &dyn Fn(Event)) -> Result<(), String> {
+    let _guard = INSTALL.lock();
+    task.check()?;
     fs::create_dir_all(dir).map_err(|e| format!("Не могу создать папку: {e}"))?;
-    let yt = dir.join("yt-dlp.exe");
-    if !yt.exists() {
-        let sums = fetch(&format!("{YTDLP}SHA2-256SUMS"), &dir.join("sums.part"), 1.0, "yt-dlp", ev)?;
-        let _ = fs::remove_file(dir.join("sums.part"));
-        let sums = String::from_utf8_lossy(&sums).into_owned();
-        let hash = sums.lines().find_map(|l| l.strip_suffix("  yt-dlp.exe")).ok_or("Не нашёл контрольную сумму yt-dlp")?;
-        install(&format!("{YTDLP}yt-dlp.exe"), hash, &yt, 22.0, "yt-dlp", ev)?;
-        let _ = fs::write(dir.join("updated"), b"");
+    if !dir.join("yt-dlp/yt-dlp.exe").exists() {
+        install_ytdlp(task, dir, ev)?;
     }
     for ((url, hash), file, mb, name) in [(QJS, "qjs.exe", 1.5, "QuickJS"), (FFMPEG, "ffmpeg.exe", 28.0, "ffmpeg")] {
         let dest = dir.join(file);
         if !dest.exists() {
-            install(url, hash, &dest, mb, name, ev)?;
+            install(task, url, hash, &dest, mb, name, ev)?;
         }
     }
     Ok(())
 }
 
-/// Раз в сутки обновляет yt-dlp: YouTube часто меняется, старые версии ломаются.
+/// Раз в сутки обновляет yt-dlp в фоне: YouTube часто меняется, старые версии ломаются.
 pub fn update(data: &Path) {
     let dir = data.join("engine");
-    let _guard = ENGINE.lock();
-    let stamp = dir.join("updated");
-    let fresh = fs::metadata(&stamp).and_then(|m| m.modified()).ok()
+    let fresh = fs::metadata(dir.join("updated")).and_then(|m| m.modified()).ok()
         .and_then(|t| SystemTime::now().duration_since(t).ok())
         .is_some_and(|d| d < Duration::from_secs(86400));
-    let yt = dir.join("yt-dlp.exe");
-    if fresh || !yt.exists() {
-        return;
-    }
-    let child = spawn(Command::new(yt).args(["--ignore-config", "-U"]).stdout(Stdio::null()).stderr(Stdio::null()));
-    if child.and_then(|mut c| c.wait().map_err(|e| e.to_string())).is_ok_and(|s| s.success()) {
-        let _ = fs::write(stamp, b"");
+    if !fresh && dir.join("yt-dlp/yt-dlp.exe").exists() {
+        let _ = install_ytdlp(&Task::new(), &dir, &|_| ());
     }
 }
 
-fn arguments(r: &Request, data: &Path, tmp: &Path) -> Vec<String> {
+fn is_youtube(url: &str) -> bool {
+    let host = url.split('/').nth(2).unwrap_or("").to_lowercase();
+    ["youtube.com", "youtu.be"].iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+/// Команда yt-dlp с общими параметрами.
+fn ytdlp(task: &Task, data: &Path) -> Command {
     let eng = data.join("engine");
-    let p = |x: &Path| x.to_string_lossy().into_owned();
+    let temp = task.temp();
+    let _ = fs::create_dir_all(&temp);
+    let mut c = Command::new(eng.join("yt-dlp/yt-dlp.exe"));
+    c.args(["--ignore-config", "--no-playlist", "--encoding", "utf-8", "--color", "never", "--js-runtimes"])
+        .arg(format!("quickjs:{}", eng.join("qjs.exe").display()))
+        .arg("--ffmpeg-location").arg(&eng).arg("--cache-dir").arg(data.join("cache"))
+        .env("TMP", &temp).env("TEMP", &temp).env("PYTHONIOENCODING", "utf-8")
+        .stdout(Stdio::piped()).stderr(Stdio::piped());
+    c
+}
+
+/// dashy делит файл на куски, и их можно качать в несколько соединений.
+fn youtube_args(hls: bool) -> [&'static str; 2] {
+    ["--extractor-args", if hls { "youtube:formats=dashy" } else { "youtube:formats=dashy;skip=hls" }]
+}
+
+fn read_all(r: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let (mut r, mut b) = (r, vec![]);
+        let _ = r.read_to_end(&mut b);
+        b
+    })
+}
+
+/// Узнаёт, что лежит по ссылке. Запускается сразу после вставки.
+pub fn lookup(task: &Task, url: &str, data: &Path, ev: &dyn Fn(Event)) -> Result<Info, String> {
+    ensure(task, &data.join("engine"), ev)?;
+    ev(Event::Status("Ищу ролик".into()));
+    ev(Event::Progress(0.0));
+    let _guard = ENGINE.read();
+    // Обычно YouTube отдаёт все качества и без решения JavaScript-задачи, а она
+    // в QuickJS занимает 6 секунд. Полный способ (JS и HLS) остаётся запасным.
+    let mut result = find(task, url, data, !is_youtube(url));
+    if is_youtube(url) && result.is_err() && task.check().is_ok() {
+        result = find(task, url, data, true);
+    }
+    remove_dir(&task.temp());
+    task.check()?;
+    result
+}
+
+fn find(task: &Task, url: &str, data: &Path, full: bool) -> Result<Info, String> {
+    let mut cmd = ytdlp(task, data);
+    if is_youtube(url) {
+        cmd.args(youtube_args(full));
+    }
+    if !full {
+        cmd.arg("--no-js-runtimes");
+    }
+    cmd.args(["-J", "--flat-playlist", "--print", "video:@V|%(title)s|%(duration_string|)s", "--print", "playlist:@L|%(title)s|%(playlist_count|)s", "--", url]);
+    let mut child = task.spawn(&mut cmd)?;
+    let errors = read_all(child.stderr.take().unwrap());
+    let out = read_all(child.stdout.take().unwrap()).join().unwrap_or_default();
+    let ok = child.wait().is_ok_and(|s| s.success());
+    let errors = errors.join().unwrap_or_default();
+    let (mut video, mut list, mut json) = (None, None, None);
+    for line in out.split(|b| *b == b'\n') {
+        if line.first() == Some(&b'{') {
+            json = Some(line.to_vec());
+            continue;
+        }
+        let line = String::from_utf8_lossy(line);
+        let split = |t: &str| t.trim_end().rsplit_once('|').map(|(a, b)| (a.to_string(), b.to_string()));
+        if let Some(t) = line.strip_prefix("@V|") {
+            video = video.or(split(t));
+        } else if let Some(t) = line.strip_prefix("@L|") {
+            list = split(t);
+        }
+    }
+    match (list, video) {
+        (Some((title, count)), _) if ok => Ok(Info { title, length: format!("роликов: {count}"), json: None }),
+        (None, Some((title, length))) if ok && json.is_some() => Ok(Info { title, length, json }),
+        _ => Err(explain(&String::from_utf8_lossy(&errors))),
+    }
+}
+
+fn arguments(r: &Request, tmp: &Path) -> Vec<String> {
     let mut a: Vec<String> = [
-        "--ignore-config", "--no-playlist", "--windows-filenames", "--no-mtime", "--embed-metadata", "--force-overwrites",
-        "--encoding", "utf-8", "--color", "never", "--newline", "--progress", "--no-simulate", "-N", "4", "--retries", "5",
-        "--progress-template", "download:@P|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(info.vcodec)s",
+        "--windows-filenames", "--no-mtime", "--embed-metadata", "--force-overwrites",
+        "--newline", "--progress", "--no-simulate", "-N", "8", "--retries", "5",
+        "--progress-template", "download:@P|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(info.vcodec)s",
         "--progress-template", "postprocess:@M",
         "--print", "before_dl:@T|%(title)s|%(height)s", "--print", "after_move:@F|%(filepath)s",
     ].map(String::from).to_vec();
-    a.extend(["--js-runtimes".into(), format!("quickjs:{}", p(&eng.join("qjs.exe")))]);
-    a.extend(["--ffmpeg-location".into(), p(&eng)]);
-    a.extend(["--cache-dir".into(), p(&data.join("cache"))]);
-    a.extend(["-P".into(), format!("home:{}", p(&r.folder)), "-P".into(), format!("temp:{}", p(tmp))]);
+    if is_youtube(&r.url) {
+        a.extend(youtube_args(false).map(String::from));
+        // пропавший кусок — это ошибка, а не повод молча склеить битый файл
+        a.extend(["--abort-on-unavailable-fragments", "--fragment-retries", "10"].map(String::from));
+    }
+    a.extend(["-P".into(), format!("home:{}", r.folder.display()), "-P".into(), format!("temp:{}", tmp.display())]);
     let mut add = |xs: &[&str]| a.extend(xs.iter().map(|x| x.to_string()));
     if r.audio {
         // M4A у YouTube есть готовый, перекодировать не нужно
@@ -227,50 +385,48 @@ fn arguments(r: &Request, data: &Path, tmp: &Path) -> Vec<String> {
             _ => add(&["-f", "bv*+ba/b", "-S", &format!("res:{h},fps,proto"), "--merge-output-format", "mkv", "--remux-video", "mkv"]),
         }
     }
-    a.extend(["--".into(), r.url.clone()]);
     a
 }
 
-/// Качает ссылку и возвращает путь к готовому файлу.
-pub fn download(r: &Request, data: &Path, ev: &dyn Fn(Event)) -> Result<PathBuf, String> {
-    CANCEL.store(false, SeqCst);
-    ev(Event::Status("Проверяю компоненты".into()));
-    let _guard = ENGINE.lock();
-    if cancelled() {
-        return Err("Отменено".into());
-    }
-    ensure(&data.join("engine"), ev)?;
+/// Качает найденный ролик и возвращает путь к готовому файлу.
+pub fn download(task: &Task, r: &Request, info: &Info, data: &Path, ev: &dyn Fn(Event)) -> Result<PathBuf, String> {
+    ev(Event::Status("Начинаю загрузку".into()));
+    ev(Event::Progress(0.0));
+    let _guard = ENGINE.read();
     fs::create_dir_all(&r.folder).map_err(|e| format!("Папка недоступна: {e}"))?;
     // недокачанное лежит на том же диске, что и результат, и всегда удаляется
     let tmp = r.folder.join(format!(".skachok-{}", std::process::id()));
-    let unpack = env::temp_dir().join(format!("skachok-{}", std::process::id()));
-    let _ = fs::create_dir_all(&unpack);
-    ev(Event::Progress(0.0));
-    ev(Event::Status("Получаю информацию о видео".into()));
-    let result = run(r, data, &tmp, &unpack, ev);
-    for d in [&tmp, &unpack] {
-        for _ in 0..10 {
-            if !d.exists() || fs::remove_dir_all(d).is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
+    let mut result = run(task, r, info, data, &tmp, ev);
+    // Иногда YouTube выдаёт набор ссылок, который сам же сразу отклоняет.
+    // Берём новый набор, а если и он не подошёл — полный способ, он надёжнее, но медленнее.
+    for full in [false, true] {
+        if !is_youtube(&r.url) || !matches!(&result, Err(e) if e == REFUSED) || task.check().is_err() {
+            break;
         }
+        remove_dir(&tmp);
+        ev(Event::Progress(0.0));
+        ev(Event::Status("YouTube отклонил загрузку, беру новые ссылки".into()));
+        result = find(task, &r.url, data, full).and_then(|info| run(task, r, &info, data, &tmp, ev));
     }
-    if cancelled() { Err("Отменено".into()) } else { result }
+    remove_dir(&tmp);
+    remove_dir(&task.temp());
+    task.check()?;
+    result
 }
 
-fn run(r: &Request, data: &Path, tmp: &Path, unpack: &Path, ev: &dyn Fn(Event)) -> Result<PathBuf, String> {
-    let mut child = spawn(
-        Command::new(data.join("engine/yt-dlp.exe")).args(arguments(r, data, tmp))
-            .env("TMP", unpack).env("TEMP", unpack).env("PYTHONIOENCODING", "utf-8")
-            .stdout(Stdio::piped()).stderr(Stdio::piped()),
-    )?;
-    let mut err = child.stderr.take().unwrap();
-    let errors = std::thread::spawn(move || {
-        let mut b = vec![];
-        let _ = err.read_to_end(&mut b);
-        String::from_utf8_lossy(&b).into_owned()
-    });
+fn run(task: &Task, r: &Request, info: &Info, data: &Path, tmp: &Path, ev: &dyn Fn(Event)) -> Result<PathBuf, String> {
+    let mut cmd = ytdlp(task, data);
+    cmd.args(arguments(r, tmp));
+    if let Some(json) = &info.json {
+        let file = task.temp().join("info.json");
+        fs::write(&file, json).map_err(|e| format!("Не могу записать временный файл: {e}"))?;
+        cmd.arg("--load-info-json").arg(file);
+    } else {
+        cmd.args(["--", &r.url]);
+    }
+    let mut child = task.spawn(&mut cmd)?;
+    let mut speed = Speed::default();
+    let errors = read_all(child.stderr.take().unwrap());
     let mut file = None;
     let mut out = BufReader::new(child.stdout.take().unwrap());
     let mut buf = vec![];
@@ -297,14 +453,14 @@ fn run(r: &Request, data: &Path, tmp: &Path, unpack: &Path, ev: &dyn Fn(Event)) 
             let f: Vec<&str> = p.split('|').collect();
             let num = |i: usize| f.get(i).and_then(|x| x.parse::<f64>().ok());
             let (Some(done), total) = (num(0), num(1).or(num(2)).unwrap_or(0.0)) else { continue };
-            let sound = f.get(4) == Some(&"none");
+            let sound = f.get(3) == Some(&"none");
             let part = if total > 0.0 { (done / total).min(1.0) as f32 } else { 0.0 };
             // видео и звук идут отдельными файлами: 0–90% и 90–100%
             ev(Event::Progress(if r.audio { part } else if sound { 0.9 + part * 0.1 } else { part * 0.9 }));
             let what = if r.audio || sound { "Звук".to_string() } else { format!("Видео{quality}") };
             let mb = |x: f64| format!("{:.1}", x / 1048576.0).replace('.', ",");
             let mut s = format!("{what}: {} из {} МБ", mb(done), mb(total));
-            if let Some(v) = num(3) {
+            if let Some(v) = speed.update(done) {
                 s += &format!(", {} МБ/с", mb(v));
             }
             ev(Event::Status(s));
@@ -314,11 +470,37 @@ fn run(r: &Request, data: &Path, tmp: &Path, unpack: &Path, ev: &dyn Fn(Event)) 
     let errors = errors.join().unwrap_or_default();
     match file {
         Some(f) if status.success() => Ok(f),
-        _ => Err(explain(&errors)),
+        _ => Err(explain(&String::from_utf8_lossy(&errors))),
     }
 }
 
+/// Средняя скорость за последние секунды: мгновенная при нескольких соединениях скачет.
+#[derive(Default)]
+struct Speed(std::collections::VecDeque<(Instant, f64)>);
+
+impl Speed {
+    fn update(&mut self, done: f64) -> Option<f64> {
+        let now = Instant::now();
+        // начался следующий файл (звук после видео)
+        if self.0.back().is_some_and(|b| done < b.1) {
+            self.0.clear();
+        }
+        self.0.push_back((now, done));
+        while self.0.len() > 2 && now - self.0[0].0 > Duration::from_secs(4) {
+            self.0.pop_front();
+        }
+        let (t, d) = self.0[0];
+        let dt = (now - t).as_secs_f64();
+        (dt > 0.5).then(|| (done - d) / dt)
+    }
+}
+
+const REFUSED: &str = "Сайт отклонил загрузку. Попробуй ещё раз чуть позже";
+
 fn explain(err: &str) -> String {
+    if err.contains("HTTP Error 403") {
+        return REFUSED.into();
+    }
     let last = err.lines().rev().find_map(|l| l.trim().strip_prefix("ERROR: ")).unwrap_or("загрузчик не вернул файл");
     let l = last.to_lowercase();
     let has = |xs: &[&str]| xs.iter().any(|x| l.contains(x));
@@ -340,11 +522,6 @@ fn explain(err: &str) -> String {
     s.into()
 }
 
-pub fn shutdown() {
-    cancel();
-    unsafe { CloseHandle(JOB.swap(0, SeqCst)) };
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,7 +531,6 @@ mod tests {
     #[test]
     #[ignore]
     fn real_downloads() {
-        init();
         let folder = env::current_dir().unwrap().join(format!("target/test/загрузки-{}", std::process::id()));
         let data = env::current_dir().unwrap().join("target/test/данные");
         for (audio, height, format) in [
@@ -368,12 +544,19 @@ mod tests {
             let url = env::var(if height > 720 { "TEST_HD" } else { "TEST_URL" }).unwrap();
             let r = Request { url, audio, height, format, bitrate: 192, folder: folder.clone() };
             let last = Mutex::new(String::new());
-            let f = download(&r, &data, &|e| if let Event::Status(s) = e { *last.lock().unwrap() = s });
-            println!("{format} {height}: {f:?} | {}", last.lock().unwrap());
+            let t0 = Instant::now();
+            let mut info = lookup(&Task::new(), &r.url, &data, &|_| ()).unwrap();
+            if env::var("TEST_REFUSED").is_ok() {
+                // испорченная подпись в адресах: YouTube ответит 403
+                let json = String::from_utf8(info.json.take().unwrap()).unwrap();
+                info.json = Some(json.replace("&sig=", "&sig=A").into_bytes());
+            }
+            let found = t0.elapsed();
+            let f = download(&Task::new(), &r, &info, &data, &|e| if let Event::Status(s) = e { if s.contains("отклонил") { println!("{s}") } *last.lock().unwrap() = s });
+            println!("{format} {height}: {} [{}], поиск {found:.1?}, всего {:.1?}, {f:?} | {}", info.title, info.length, t0.elapsed(), last.lock().unwrap());
             assert!(f.unwrap().extension().unwrap() == format);
         }
-        let bad = Request { url: "https://example.com/".into(), audio: true, height: 0, format: "mp3", bitrate: 192, folder: folder.clone() };
-        println!("плохая ссылка: {:?}", download(&bad, &data, &|_| ()));
+        println!("плохая ссылка: {:?}", lookup(&Task::new(), "https://example.com/", &data, &|_| ()).err());
         assert!(!fs::read_dir(&folder).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().starts_with(".skachok")));
     }
 }
