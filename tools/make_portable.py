@@ -16,7 +16,7 @@ Keep the SkachokData folder next to Skachok.exe: it holds everything the app nee
 If Windows shows a warning, click "More info", then "Run anyway". The app is not signed.
 
 You need 64-bit Windows 10 (1803) or later.
-https://github.com/PrlChupa/Skachok
+https://github.com/TomiRoba/Skachok
 
 ----------------------------------------
 
@@ -30,7 +30,7 @@ Skachok, полная портативная версия
 Программа не подписана, поэтому такое бывает.
 
 Нужна 64-битная Windows 10 (1803) или новее.
-Страница программы: https://github.com/PrlChupa/Skachok
+Страница программы: https://github.com/TomiRoba/Skachok
 """
 parts = """This archive includes separate programs by other authors.
 В архив входят отдельные программы других авторов:

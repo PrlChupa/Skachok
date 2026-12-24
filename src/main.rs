@@ -916,7 +916,7 @@ fn main() {
         std::thread::spawn(move || {
             if let Ok(exe) = std::env::current_exe() {
                 engine::clean_update(&exe);
-                if let Ok(Some(v)) = engine::self_update(engine::RELEASES, env!("CARGO_PKG_VERSION"), &exe) {
+                if let Ok(Some(v)) = engine::self_update(engine::LATEST, env!("CARGO_PKG_VERSION"), &exe) {
                     SetWindowTextW(hwnd, wide(&tr!("Skachok: перезапусти для версии {v}", "Skachok: restart to get version {v}")).as_ptr());
                 }
             }

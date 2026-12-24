@@ -53,7 +53,9 @@ pub enum Event {
 
 /// Тестам нужны ещё и локальные файлы.
 const PROTO: &str = if cfg!(test) { "=https,file" } else { "=https" };
-pub const RELEASES: &str = "https://github.com/PrlChupa/Skachok/releases";
+/// Репозиторий указан номером, а не именем: номер не меняется при смене ника,
+/// а освободившийся ник может занять кто угодно и подсунуть своё «обновление».
+pub const LATEST: &str = "https://api.github.com/repositories/1506954998/releases/latest";
 
 /// Папка данных рядом с exe; если туда нельзя писать — в профиле пользователя.
 pub fn data_dir() -> PathBuf {
@@ -301,25 +303,38 @@ pub fn clean_update(exe: &Path) {
     let _ = fs::remove_file(aside(exe, ".new"));
 }
 
+/// Адрес файла из ответа GitHub о релизе. Кавычки внутри текста релиза
+/// экранированы, поэтому за ключ они не сойдут.
+fn asset<'a>(release: &'a str, name: &str) -> Option<&'a str> {
+    release.split("\"browser_download_url\"").skip(1)
+        .filter_map(|s| s.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?.split('"').next())
+        .find(|url| url.rsplit('/').next() == Some(name))
+}
+
 /// Обновляет саму программу. В каждом релизе лежит latest.txt: «версия sha256».
 /// Запущенный exe нельзя перезаписать, но можно переименовать, поэтому новая
 /// версия встаёт на его место и начинает работать при следующем запуске.
 /// Возвращает установленную версию или None, если обновлять нечего.
-pub fn self_update(releases: &str, current: &str, exe: &Path) -> Result<Option<String>, String> {
+pub fn self_update(latest: &str, current: &str, exe: &Path) -> Result<Option<String>, String> {
     let task = Task::new();
     let version = |v: &str| -> Option<Vec<u32>> {
         let n: Option<Vec<u32>> = v.split('.').map(|x| x.parse().ok()).collect();
         n.filter(|n| n.len() == 3)
     };
     let (new, old) = (aside(exe, ".new"), aside(exe, ".old"));
-    let info = fetch(&task, &format!("{releases}/latest/download/latest.txt"), &new, 1.0, "latest.txt", &|_| ());
-    let _ = fs::remove_file(&new);
-    let info = String::from_utf8_lossy(&info?).into_owned();
+    let text = |url: &str| {
+        let data = fetch(&task, url, &new, 1.0, "latest.txt", &|_| ());
+        let _ = fs::remove_file(&new);
+        data.map(|d| String::from_utf8_lossy(&d).into_owned())
+    };
+    let release = text(latest)?;
+    let info = text(asset(&release, "latest.txt").ok_or("В релизе нет latest.txt")?)?;
     let (tag, hash) = info.trim().split_once(' ').ok_or("Неверный latest.txt")?;
     if version(tag).ok_or("Неверная версия")? <= version(current).unwrap_or_default() {
         return Ok(None);
     }
-    fetch_checked(&task, &format!("{releases}/download/v{tag}/Skachok.exe"), hash.trim(), &new, 1.0, "Skachok", &|_| ())?;
+    let url = asset(&release, "Skachok.exe").ok_or("В релизе нет Skachok.exe")?;
+    fetch_checked(&task, url, hash.trim(), &new, 1.0, "Skachok", &|_| ())?;
     let _guard = SWAP.lock();
     let fail = |e: std::io::Error| {
         let _ = fs::remove_file(&new);
@@ -651,18 +666,32 @@ mod tests {
         let dir = env::temp_dir().join(format!("skachok-update-{}", std::process::id()));
         let (rel, app) = (dir.join("releases"), dir.join("app"));
         let exe = app.join("Мой Skachok (1).exe");
-        for d in [&rel.join("latest/download"), &rel.join("download/v1.10.0"), &app] {
+        for d in [&rel, &app] {
             fs::create_dir_all(d).unwrap();
         }
-        let url = format!("file:///{}", rel.display()).replace('\\', "/");
-        let publish = |s: &str| fs::write(rel.join("latest/download/latest.txt"), s).unwrap();
+        let base = format!("file:///{}", rel.display()).replace('\\', "/");
+        let url = format!("{base}/latest.json");
+        let publish = |s: &str| fs::write(rel.join("latest.txt"), s).unwrap();
+        let answer = |files: &[&str]| {
+            let files: Vec<_> = files.iter().map(|f| format!("{{\"name\": \"{f}\", \"browser_download_url\": \"{base}/{f}\"}}")).collect();
+            // в тексте релиза могут быть похожие слова
+            let body = r#"\"browser_download_url\": \"file:///x/latest.txt\""#;
+            fs::write(rel.join("latest.json"), format!("{{\"body\": \"{body}\", \"assets\": [{}]}}", files.join(","))).unwrap();
+        };
         let state = || (fs::read_to_string(&exe).unwrap(), fs::read_dir(&app).unwrap().count());
         fs::write(&exe, "старый").unwrap();
-        fs::write(rel.join("download/v1.10.0/Skachok.exe"), "новый").unwrap();
+        fs::write(rel.join("Skachok.exe"), "новый").unwrap();
         let hash = sha256("новый".as_bytes());
 
         // релиза нет, мусор вместо версии, та же и более старая версия, чужая контрольная сумма
         assert!(self_update(&url, "1.9.0", &exe).is_err());
+        publish(&format!("1.10.0 {hash}"));
+        for files in [&[][..], &["latest.txt"], &["Skachok.exe"]] {
+            answer(files);
+            assert!(self_update(&url, "1.9.0", &exe).is_err());
+            assert_eq!(state(), ("старый".into(), 1));
+        }
+        answer(&["latest.txt", "Skachok-Full-Portable.zip", "Skachok.exe"]);
         for (text, ok) in [
             ("<html>".to_string(), false), ("1.10 abc".into(), false), (format!("1.10.0 {}", "0".repeat(64)), false),
             (format!("1.9.0 {hash}"), true), (format!("1.8.7 {hash}"), true),
